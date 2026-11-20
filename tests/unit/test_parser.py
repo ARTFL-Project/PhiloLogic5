@@ -402,6 +402,33 @@ def test_abbreviations_are_indexed_as_their_expansion(language):
     ]
 
 
+@pytest.mark.unit
+def test_abbreviation_in_a_choice_is_one_of_its_readings():
+    """Test that an <abbr expan="..."> in a <choice> is read as a reading of the choice before it is expanded: the
+    expansion indexed is that of the <expan> reading, once, at the bytes of the abbreviation shown."""
+    xml = (
+        '<text><body><div><p>Un <choice><abbr expan="Saint">S.</abbr><expan>Saint</expan></choice> Paul, deux '
+        '<abbr expan="Monsieur">M.</abbr> trois.</p></div></body></text>'
+    )
+    output = io.StringIO()
+    XMLParser(output, 1, len(xml.encode("utf8")), metadata_sql_types={}).parse(io.StringIO(xml))
+    data = xml.encode("utf8")
+    words = []
+    for line in output.getvalue().split("\n")[:-1]:
+        kind, name, _, attrib = line.split("\t")
+        if kind == "word":
+            attrib = json.loads(attrib)
+            words.append((name, data[attrib["start_byte"] : attrib["end_byte"]].decode("utf8")))
+    assert words == [
+        ("un", "Un"),
+        ("saint", "S."),
+        ("paul", "Paul"),
+        ("deux", "deux"),
+        ("monsieur", "M."),
+        ("trois", "trois"),
+    ]
+
+
 def parse_div_head(head, div_tag='<div type="chapter">'):
     """Parse a div with the given head, and return the head the parser gives the div."""
     text = f"<TEI><text><body>{div_tag}\n{head}\n<p>Some text.</p>\n</div></body></text></TEI>\n"
