@@ -221,7 +221,7 @@ class LineWrapper:
 
     def __getitem__(self, key):
         if self.row is None:
-            self.row = self.db.get_page(self.hit_offset, self.doc_id)
+            self.row = self.db.get_line(self.hit_offset, self.doc_id)
         return _safe_lookup(self.row, key)
 
     def __getattr__(self, name):

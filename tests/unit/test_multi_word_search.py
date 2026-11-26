@@ -22,6 +22,7 @@ from philologic.runtime.multi_word_search import (
     _groups_overlap,
     _one_group_docs,
     _process_n_groups_numba,
+    _process_n_groups_within,
     _search_docs,
     _text_order,
 )
@@ -31,8 +32,8 @@ def match_n_groups(hits, ordered, max_distance, exact, dedup):
     """The hits of a search of N groups in one document, as _n_groups_docs finds them (before putting them in text
     order)."""
     common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
-    return _process_n_groups_numba(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None,
-                                   0, dedup)
+    kernel = _process_n_groups_within if max_distance else _process_n_groups_numba
+    return kernel(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None, 0, dedup)
 
 
 def make_hits(sentences, words):
@@ -185,6 +186,66 @@ class TestTextOrder:
             rows = np.concatenate(blocks)
             expected = rows[np.lexsort([rows[:, c] for c in range(rows.shape[1] - 1, 7, -2)])]
             assert np.array_equal(_text_order(rows, 6), expected)
+
+
+def random_groups(rng, n_groups, n_sentences, length, vocabulary):
+    """The hits of n_groups groups in random sentences: groups of random words (sharing some), each word's hits in
+    position order but some at the byte offset of the word before (a contraction split in two), some twice in a group
+    (a word under two of its keys)"""
+    words = rng.integers(0, vocabulary, (n_sentences, length))
+    shared_byte = rng.random((n_sentences, length)) < 0.15
+    groups = [set(rng.choice(vocabulary, int(rng.integers(1, 3)), replace=False).tolist()) for _ in range(n_groups)]
+    hits = []
+    for group in groups:
+        rows = []
+        for sent in range(n_sentences):
+            run = []
+            for pos in range(length):
+                if words[sent, pos] in group:
+                    byte = sent * 100000 + 10 * (pos - 1 if shared_byte[sent, pos] and pos else pos)
+                    run.append([1, 1, 1, 1, 1, sent + 1, 0, pos + 1, byte])
+                    if rng.random() < 0.05:
+                        run.append(run[-1])
+            run.sort(key=lambda r: r[8])  # by byte offset, as the index: the words of a contraction in either order
+            rows += run
+        hits.append(np.array(rows, dtype=np.uint32).reshape(-1, 9))
+    return hits, groups
+
+
+@pytest.mark.unit
+class TestWithinDistance:
+    """Searches of N groups within a distance try only the combinations within reach: the same hits as trying all, in
+    the same order, and long sentences no longer have too many combinations to make room for."""
+
+    @pytest.mark.parametrize("n_groups", [3, 4])
+    def test_as_trying_all(self, n_groups):
+        rng = np.random.default_rng(n_groups)
+        for trial in range(150):
+            hits, groups = random_groups(rng, n_groups, int(rng.integers(1, 4)), int(rng.integers(3, 25)), 6)
+            if any(len(h) == 0 for h in hits):
+                continue
+            common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+            ordered = bool(rng.integers(0, 2))
+            dedup = not ordered and _groups_overlap([list(g) for g in groups])
+            distance = int(rng.integers(n_groups - 1, n_groups + 6))
+            exact = bool(rng.integers(0, 2))
+            phrase_next = None
+            phrase_words = 0
+            if rng.random() < 0.3:  # the first two groups a phrase
+                phrase_next = np.zeros(n_groups, dtype=np.bool_)
+                phrase_next[0] = True
+                phrase_words = 1
+            args = (common, sizes, offsets, n_groups, n_sentences, ordered, distance, exact, phrase_next, phrase_words,
+                    dedup)
+            assert np.array_equal(_process_n_groups_within(*args), _process_n_groups_numba(*args)), trial
+
+    def test_long_sentence(self):
+        """One sentence of 300 times "a b c d": 300^4 = 8.1e9 combinations of all (the room for them was 486 GB), and
+        one hit within 3 words for each 4 words in a row."""
+        sentences = [["a", "b", "c", "d"] * 300]
+        found = search(sentences, (["a"], ["b"], ["c"], ["d"]), False, 3)
+        assert len(found) == len(set(found)) == 1200 - 3
+        assert set(found) == {(1, tuple(range(start, start + 4))) for start in range(1, 1200 - 2)}
 
 
 @pytest.mark.unit

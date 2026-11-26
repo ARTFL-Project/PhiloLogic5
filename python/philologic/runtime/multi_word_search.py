@@ -562,10 +562,16 @@ def _n_groups_docs(addresses, lengths, group_start, cursors, heaps, state, rare,
             for g in range(n_groups):
                 group_hits[g] = _in_corpus(group_hits[g], corpus_rows, depth_starts)
         common, offsets, sizes, n_sentences = _common_sentence_hits(group_hits, cooc_slice)
-        hits = _process_n_groups_numba(
-            common, sizes, offsets, n_groups, n_sentences, cooc_order, max_distance, exact_distance, phrase_next,
-            phrase_words, dedup
-        )
+        if max_distance > 0:
+            hits = _process_n_groups_within(
+                common, sizes, offsets, n_groups, n_sentences, cooc_order, max_distance, exact_distance, phrase_next,
+                phrase_words, dedup
+            )
+        else:
+            hits = _process_n_groups_numba(
+                common, sizes, offsets, n_groups, n_sentences, cooc_order, max_distance, exact_distance, phrase_next,
+                phrase_words, dedup
+            )
         if hits.shape[0]:
             out, n_out = _append_in_text_order(out, n_out, hits, cooc_slice)
             if n_out >= want:
@@ -912,6 +918,176 @@ def _process_n_groups_numba(all_hits, all_sizes, group_offsets, n_groups, n_sent
                     break
                 indices[g] = 0
 
+        if dedup:
+            out_idx = _drop_repeated_rows(output, sentence_start, out_idx)
+
+    return output[:out_idx]
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _first_after(all_hits, start, by_position, size, position):
+    """The index in by_position (the indices of size hits from start, by position) of the first hit after position"""
+    low, high = 0, size
+    while low < high:
+        middle = (low + high) // 2
+        if all_hits[start + by_position[middle], 7] <= position:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _process_n_groups_within(all_hits, all_sizes, group_offsets, n_groups, n_sentences, cooc_order, max_distance,
+                             exact_distance, phrase_next, phrase_words, dedup):
+    """_process_n_groups_numba for searches within max_distance (or at exactly it): the same hits, in the same order,
+    but trying only the combinations of hits within the distance of their first word, rather than all, which in long
+    sentences are too many to try or to make room for (two sentences of chinese_classics have 10^11): each hit of each
+    group with the hits of the other groups after it within the distance. The hits of a sentence are then put in the
+    order of the combinations of all, by the index of each group's hit."""
+    out_cols = 9 + 2 * (n_groups - 1)
+    output = np.empty((64, out_cols), dtype=np.uint32)
+    combos = np.empty((64, n_groups), dtype=np.int64)  # each hit's index in the sentence's hits of each group
+    out_idx = 0
+    reach = max_distance + phrase_words  # how far after the first word the last can be
+    group_pos = np.zeros(n_groups, dtype=np.int64)
+    sent_sizes = np.empty(n_groups, dtype=np.int64)
+    sent_starts = np.empty(n_groups, dtype=np.int64)
+    indices = np.zeros(n_groups, dtype=np.int64)
+    positions = np.zeros(n_groups, dtype=np.int64)
+    sorted_indices = np.zeros(n_groups, dtype=np.int64)
+    low = np.zeros(n_groups, dtype=np.int64)
+    high = np.zeros(n_groups, dtype=np.int64)
+    current = np.zeros(n_groups, dtype=np.int64)
+
+    for sent_idx in range(n_sentences):
+        longest = 0
+        for g in range(n_groups):
+            sent_sizes[g] = all_sizes[g, sent_idx]
+            sent_starts[g] = group_offsets[g] + group_pos[g]
+            group_pos[g] += sent_sizes[g]
+            longest = max(longest, sent_sizes[g])
+        if sent_sizes.min() == 0:
+            continue
+        # each group's hits by position: they are by byte offset, which two words share where a contraction is split
+        by_position = np.empty((n_groups, longest), dtype=np.int64)
+        for g in range(n_groups):
+            for i in range(sent_sizes[g]):  # insertion sort: stable, and quick for hits nearly in order
+                j = i - 1
+                while j >= 0 and all_hits[sent_starts[g] + by_position[g, j], 7] > all_hits[sent_starts[g] + i, 7]:
+                    by_position[g, j + 1] = by_position[g, j]
+                    j -= 1
+                by_position[g, j + 1] = i
+        sentence_start = out_idx
+
+        for first in range(n_groups):  # the group of the first word
+            if cooc_order and first > 0:
+                break  # in query order, it is the first group's
+            for k in range(sent_sizes[first]):
+                first_position = all_hits[sent_starts[first] + k, 7]
+                found = True
+                for g in range(n_groups):
+                    if g != first:
+                        low[g] = _first_after(all_hits, sent_starts[g], by_position[g], sent_sizes[g], first_position)
+                        high[g] = _first_after(
+                            all_hits, sent_starts[g], by_position[g], sent_sizes[g], first_position + reach
+                        )
+                        if low[g] == high[g]:
+                            found = False
+                            break
+                        current[g] = low[g]
+                if not found:
+                    continue
+                while True:
+                    for g in range(n_groups):
+                        indices[g] = k if g == first else by_position[g, current[g]]
+                        positions[g] = all_hits[sent_starts[g] + indices[g], 7]
+
+                    # (as in _process_n_groups_numba)
+                    valid = True
+                    if cooc_order:
+                        for g in range(n_groups - 1):
+                            if positions[g] >= positions[g + 1]:
+                                valid = False
+                                break
+                    else:
+                        for g in range(n_groups):
+                            for g2 in range(g + 1, n_groups):
+                                if positions[g] == positions[g2]:
+                                    valid = False
+                                    break
+                            if not valid:
+                                break
+                    if valid and phrase_next is not None:
+                        valid = _phrases_together(all_hits, sent_starts, indices, positions, phrase_next, n_groups)
+                    if valid:
+                        min_pos = positions[0]
+                        max_pos = positions[0]
+                        for g in range(1, n_groups):
+                            if positions[g] < min_pos:
+                                min_pos = positions[g]
+                            if positions[g] > max_pos:
+                                max_pos = positions[g]
+                        span = max_pos - min_pos - phrase_words
+                        if exact_distance:
+                            if span != max_distance:
+                                valid = False
+                        else:
+                            if span > max_distance:
+                                valid = False
+
+                    if valid:
+                        for g in range(n_groups):
+                            sorted_indices[g] = g
+                        for i in range(1, n_groups):
+                            key_pos = positions[sorted_indices[i]]
+                            key_idx = sorted_indices[i]
+                            j = i - 1
+                            while j >= 0 and positions[sorted_indices[j]] > key_pos:
+                                sorted_indices[j + 1] = sorted_indices[j]
+                                j -= 1
+                            sorted_indices[j + 1] = key_idx
+                        if out_idx == output.shape[0]:
+                            grown = np.empty((2 * out_idx, out_cols), dtype=np.uint32)
+                            grown[:out_idx] = output[:out_idx]
+                            output = grown
+                            grown_combos = np.empty((2 * out_idx, n_groups), dtype=np.int64)
+                            grown_combos[:out_idx] = combos[:out_idx]
+                            combos = grown_combos
+                        first_hit_idx = sent_starts[sorted_indices[0]] + indices[sorted_indices[0]]
+                        for c in range(9):
+                            output[out_idx, c] = all_hits[first_hit_idx, c]
+                        col = 9
+                        for g_idx in range(1, n_groups):
+                            g = sorted_indices[g_idx]
+                            hit_idx = sent_starts[g] + indices[g]
+                            output[out_idx, col] = all_hits[hit_idx, 7]
+                            output[out_idx, col + 1] = all_hits[hit_idx, 8]
+                            col += 2
+                        for g in range(n_groups):
+                            combos[out_idx, g] = indices[g]
+                        out_idx += 1
+
+                    g = n_groups - 1  # the next combination of the hits within the distance
+                    while g >= 0:
+                        if g != first:
+                            current[g] += 1
+                            if current[g] < high[g]:
+                                break
+                            current[g] = low[g]
+                        g -= 1
+                    if g < 0:
+                        break
+
+        n = out_idx - sentence_start
+        if n > 1:  # in the order of the combinations of all: by the index of each group's hit, the last's first
+            order = np.arange(n)
+            keys = np.empty(n, dtype=np.int64)
+            for g in range(n_groups - 1, -1, -1):
+                for i in range(n):
+                    keys[i] = combos[sentence_start + order[i], g]
+                order = order[np.argsort(keys, kind="mergesort")]
+            output[sentence_start:out_idx] = output[sentence_start:out_idx][order]
         if dedup:
             out_idx = _drop_repeated_rows(output, sentence_start, out_idx)
 
