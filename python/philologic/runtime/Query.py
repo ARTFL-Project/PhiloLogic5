@@ -8,20 +8,8 @@ import time
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
-# Set Numba cache directory BEFORE importing numba — otherwise Numba resolves
-# its cache locator using the default (write next to source file), which fails
-# when the source is in a read-only site-packages directory.
-_cache_dir = os.environ.get("NUMBA_CACHE_DIR", "/var/lib/philologic5/numba_cache")
-if not os.access(_cache_dir, os.W_OK):
-    _cache_dir = f"/tmp/philologic_numba_cache_{os.getuid()}"
-    os.makedirs(_cache_dir, mode=0o755, exist_ok=True)
-os.environ["NUMBA_CACHE_DIR"] = _cache_dir
-
-import numba
 import numpy as np
 import regex as re
-
-numba.config.CACHE_DIR = _cache_dir
 
 from philologic.runtime import HitList
 from philologic.runtime.exceptions import BadRequest

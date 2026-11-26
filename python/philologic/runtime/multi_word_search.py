@@ -16,7 +16,6 @@ from numba import types
 from numba.core import cgutils
 from numba.extending import intrinsic
 
-# (Query sets the Numba cache directory, before the kernels below are defined)
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.Query import EARLY_FLUSH_HITS, _load_word_arrays, get_word_groups, merge_order, search_word
 

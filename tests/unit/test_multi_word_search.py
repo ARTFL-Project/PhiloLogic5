@@ -15,7 +15,6 @@ from numba.typed import List
 REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-import philologic.runtime.Query  # noqa: F401 (sets the Numba cache directory)
 from philologic.runtime.multi_word_search import (
     _Forms,
     _common_sentence_hits,
