@@ -153,7 +153,8 @@ def _stored_hits(db_path, txn, word, overflow_words):
             return None
         return np.frombuffer(buffer, dtype=np.uint32).reshape(-1, 9)
     file_path = os.path.join(db_path, "overflow_words", f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin")
-    return np.memmap(file_path, dtype=np.uint32, mode="r").reshape(-1, 9)
+    # as a plain array: slicing a memmap is slow
+    return np.memmap(file_path, dtype=np.uint32, mode="r").view(np.ndarray).reshape(-1, 9)
 
 
 def _word_hits(db_path, txn, word, overflow_words):
@@ -304,7 +305,8 @@ def filter_philo_ids(corpus_philo_ids, philo_ids) -> np.ndarray:
         return philo_ids[overall_mask]
 
 
-_EARLY_FLUSH_BYTES = 100 * 9 * 4  # 100 hits × 36 bytes — enough for first page
+EARLY_FLUSH_HITS = 100  # hits a search writes out at once, enough for a first page
+_EARLY_FLUSH_BYTES = EARLY_FLUSH_HITS * 9 * 4
 
 
 def _write_with_early_flush(output_file, data):

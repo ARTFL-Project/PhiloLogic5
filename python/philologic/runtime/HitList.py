@@ -466,12 +466,8 @@ class HitList(object):
         if self.position == n:
             pass
         else:
-            while n >= len(self):
-                if self.done:
-                    raise IndexError
-                else:
-                    time.sleep(0.01)
-                    self.update()
+            if not self._wait(lambda: n < len(self)):
+                raise IndexError
             offset = self.hitsize * n
             self.fh.seek(offset)
             self.position = n
@@ -499,9 +495,24 @@ class HitList(object):
             self.count = int(self.size / self.hitsize)
 
     def finish(self):
-        while not self.done:
+        self.update()
+        self._wait(lambda: False)
+
+    def wait_for(self, n):
+        """Wait until the hitlist has n hits, or is done with fewer."""
+        self._wait(lambda: n <= len(self))
+
+    def _wait(self, enough):
+        """Wait until enough() or the hitlist is done; return whether enough(). Checked every millisecond at first, as
+        a search's first hits come soon, then every 10 at most."""
+        delay = 0.001
+        while not enough():
+            if self.done:
+                return False
+            time.sleep(delay)
+            delay = min(2 * delay, 0.01)
             self.update()
-            time.sleep(0.01)
+        return True
 
     def _read_at(self, fh, offset, size):
         fh.seek(offset)
@@ -531,12 +542,8 @@ class HitList(object):
         # should do some work to read k at once, track buffer state.
         if not self.done:
             self.update()
-        while n >= len(self):
-            if self.done:
-                raise IndexError
-            else:
-                time.sleep(0.01)
-                self.update()
+        if not self._wait(lambda: n < len(self)):
+            raise IndexError
         if n != self.position:
             offset = self.hitsize * n
             self.fh.seek(offset)
