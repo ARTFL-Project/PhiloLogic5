@@ -36,7 +36,8 @@ class _Env:
         """The environment of the files at path, if their identity is files before and after they are opened (else
         the files were replaced in between: then those opened, as they are by then)"""
         while True:
-            self.env = lmdb.open(path, readonly=True, lock=False, readahead=False)
+            # (with readahead: py-lmdb reads every page of a value before returning it, one at a time without)
+            self.env = lmdb.open(path, readonly=True, lock=False)
             opened = _identity(_data_file(path))
             if opened == files:
                 break
