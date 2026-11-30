@@ -560,31 +560,46 @@ def _whole_doc(doc, whole_docs):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
+def _hits_from(hits, start, corpus_rows, o, depth, past):
+    """The first of hits from start (in text order) not before object o of corpus_rows (its first depth ids); with
+    past, nor within it"""
+    low, high = start, hits.shape[0]
+    while low < high:
+        middle = (low + high) // 2
+        order = _compare_sentences(hits, middle, corpus_rows, o, depth)
+        if order < 0 or (past and order == 0):
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
 def _in_corpus(hits, corpus_rows, depth_starts):
-    """Those of hits (of one document) within one of the corpus objects corpus_rows: those of depth d (the length of
-    their id up to its first 0) from depth_starts[d] to depth_starts[d + 1], in order. A hit is within an object if it
-    has the first d ids of its id."""
+    """Those of hits (of one document, in text order) within one of the corpus objects corpus_rows: those of depth d
+    (the length of their id up to its first 0) from depth_starts[d] to depth_starts[d + 1], in order. A hit is within
+    an object if it has the first d ids of its id: those within one are a range of hits, found by search for each of
+    the document's objects."""
     keep = np.zeros(hits.shape[0], np.bool_)
-    n_kept = 0
-    for i in range(hits.shape[0]):
+    if hits.shape[0]:
+        doc = hits[0, 0]
         for depth in range(2, 8):
             low, high = depth_starts[depth], depth_starts[depth + 1]
-            while low < high and not keep[i]:
+            while low < high:  # the document's first object of this depth
                 middle = (low + high) // 2
-                order = 0
-                for c in range(depth):
-                    if corpus_rows[middle, c] != hits[i, c]:
-                        order = -1 if corpus_rows[middle, c] < hits[i, c] else 1
-                        break
-                if order == 0:
-                    keep[i] = True
-                elif order < 0:
+                if corpus_rows[middle, 0] < doc:
                     low = middle + 1
                 else:
                     high = middle
-            if keep[i]:
-                n_kept += 1
-                break
+            start = 0
+            for o in range(low, depth_starts[depth + 1]):
+                if corpus_rows[o, 0] != doc:
+                    break
+                start = _hits_from(hits, start, corpus_rows, o, depth, False)
+                end = _hits_from(hits, start, corpus_rows, o, depth, True)
+                keep[start:end] = True
+                start = end
+    n_kept = keep.sum()
     kept = np.empty((n_kept, hits.shape[1]), hits.dtype)
     row = 0
     for i in range(hits.shape[0]):
