@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from philologic.runtime import multi_word_search  # noqa: E402
+from philologic.runtime.Query import _partial_merge_first_n  # noqa: E402
 from philologic.runtime.multi_word_search import (  # noqa: E402
     _Forms,
     _common_sentence_hits,
@@ -283,6 +284,31 @@ def test_forms_of_a_word_in_order():
             if corpus is not None:
                 expected = expected[np.isin(expected[:, 0], docs)]
             assert np.array_equal(found, expected)
+
+
+@pytest.mark.unit
+def test_first_hits_of_the_forms_of_a_word():
+    """The first n hits of the forms of a word, those of the hits of all sorted stably by document and byte offset
+    (those at the same place in the order of the forms), and what is left of each form's"""
+    rng = np.random.default_rng(6)
+    for _ in range(300):
+        arrays = []
+        for form in range(int(rng.integers(1, 40))):
+            count = int(rng.integers(0, 30))
+            hits = np.zeros((count, 9), np.uint32)
+            hits[:, 0] = rng.integers(1, 5, count)
+            hits[:, 8] = rng.integers(0, 12, count)  # (many at the same place)
+            hits[:, 7] = form
+            arrays.append(hits[np.lexsort((hits[:, 8], hits[:, 0]))])
+        n = int(rng.integers(1, 120))
+        first, rest = _partial_merge_first_n(arrays, n)
+        every = np.concatenate(arrays)
+        expected = every[np.lexsort((every[:, 8], every[:, 0]), axis=0)][:n]
+        assert np.array_equal(first, expected)
+        taken = [len(a) - len(r) for a, r in zip(arrays, rest)]
+        assert sum(taken) == len(first)
+        assert all(np.array_equal(r, a[t:]) for a, r, t in zip(arrays, rest, taken))
+        assert all(np.array_equal(first[first[:, 7] == form], a[:t]) for form, (a, t) in enumerate(zip(arrays, taken)))
 
 
 def in_parts(kernel, room, *args):
