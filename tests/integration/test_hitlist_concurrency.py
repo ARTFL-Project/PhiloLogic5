@@ -23,7 +23,7 @@ import pytest
 REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from philologic.runtime import HitList, MetadataQuery, Query  # noqa: E402
+from philologic.runtime import HitList, MetadataQuery, Query, multi_word_search  # noqa: E402
 from philologic.runtime.DB import DB  # noqa: E402
 from tests.fixtures.hitlist_workers import fingerprint, orphan_producer, query_worker, run_query  # noqa: E402
 
@@ -150,6 +150,76 @@ class TestFilesRemovedOrFailing:
             db.query("man", "single_term", "0", raw_results=True, year=ALL_YEARS)
         monkeypatch.undo()
         assert fingerprint(db.query("man", "single_term", "0", raw_results=True, year=ALL_YEARS)) == expected
+
+
+@pytest.mark.integration
+class TestTooManyResults:
+    """A co-occurrence search stops once its hits would take more than cooccurrence_hitlist_limit bytes, and any search
+    once they would take more than the disk has left: refused, to its readers and to the next requests for it, which
+    don't search again until the hitlist cleanup removes the refusal."""
+
+    PAIR = ("the man", "sentence_unordered", "0")  # (41,779 hits of 44 bytes in ELTeC)
+
+    def query(self, db, monkeypatch, limit, **kwargs):
+        monkeypatch.setattr(Query, "cooccurrence_hitlist_limit", lambda: limit)
+        return db.query(*self.PAIR, raw_results=True, **kwargs)
+
+    def hitlists(self, db):
+        return [f for f in hitlist_files(db) if f.endswith(".hitlist")]
+
+    def test_up_to_the_limit_nothing_changes(self, db, monkeypatch):
+        expected = fingerprint(db.query(*self.PAIR, raw_results=True))
+        for f in hitlist_files(db):
+            os.remove(f)
+        assert fingerprint(self.query(db, monkeypatch, expected[0] * 44)) == expected
+
+    def test_past_the_limit_the_search_is_refused(self, db, monkeypatch):
+        expected = fingerprint(db.query(*self.PAIR, raw_results=True))
+        for f in hitlist_files(db):
+            os.remove(f)
+        limit = expected[0] * 44 - 1
+        for _ in range(2):  # the request starting the search, then one finding it refused
+            with pytest.raises(HitList.TooManyResults, match=f"more than {expected[0] - 1:,} results"):
+                fingerprint(self.query(db, monkeypatch, limit))
+        assert [os.path.getsize(f) for f in self.hitlists(db)] == [0]  # the hits it wrote are gone
+        assert not [f for f in hitlist_files(db) if f.endswith(".refused")]
+
+        def searching(*args, **kwargs):
+            raise AssertionError("searched again")
+
+        monkeypatch.setattr(multi_word_search, "search_cooccurrences", searching)
+        with pytest.raises(HitList.TooManyResults):  # (not the HitlistFailed of a search raising)
+            fingerprint(self.query(db, monkeypatch, None))
+        monkeypatch.undo()
+        for f in hitlist_files(db):  # as the hitlist cleanup removes them
+            os.remove(f)
+        assert fingerprint(db.query(*self.PAIR, raw_results=True)) == expected
+
+    def test_sorted_search_past_the_limit_is_refused(self, db, monkeypatch):
+        """Its hits past the first batch go to a temporary file first, which holds as many as the hitlist may."""
+        expected = fingerprint(db.query(*self.PAIR, raw_results=True, sort_order=["title"]))
+        for f in hitlist_files(db):
+            os.remove(f)
+        monkeypatch.setattr(multi_word_search, "_CALL_BYTES", 44 * 100)  # batches of 100 hits
+        for limit in (44 * 500, expected[0] * 44 - 1):  # past it in the temporary file, then in copying it out
+            with pytest.raises(HitList.TooManyResults):
+                fingerprint(self.query(db, monkeypatch, limit, sort_order=["title"]))
+            for f in hitlist_files(db):
+                os.remove(f)
+        assert fingerprint(self.query(db, monkeypatch, expected[0] * 44, sort_order=["title"])) == expected
+
+    def test_any_search_is_refused_once_the_disk_is_full(self, db, monkeypatch):
+        expected = fingerprint(db.query("the", "single_term", "0", raw_results=True))
+        for f in hitlist_files(db):
+            os.remove(f)
+        monkeypatch.setattr(HitList, "_disk_left", lambda fd: 36 * 100)
+        with pytest.raises(HitList.TooManyResults, match="more disk space than the server has left"):
+            fingerprint(db.query("the", "single_term", "0", raw_results=True))
+        assert not [f for f in hitlist_files(db) if f.endswith(".total")]  # (its number of hits, said at once)
+        monkeypatch.undo()
+        for f in hitlist_files(db):
+            os.remove(f)
+        assert fingerprint(db.query("the", "single_term", "0", raw_results=True)) == expected
 
 
 @pytest.mark.integration

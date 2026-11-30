@@ -11,16 +11,77 @@ from contextlib import contextmanager
 import numpy as np
 from unidecode import unidecode
 
+from .exceptions import BadRequest
 from .HitWrapper import HitWrapper
 from .sql_validation import validate_column, validate_philo_type
 
 obj_dict = {"doc": 1, "div1": 2, "div2": 3, "div3": 4, "para": 5, "sent": 6, "word": 7}
 
 FAILED = "failed\n"  # the .done flag of a hitlist whose production failed (see fail_hitlist)
+REFUSED = "refused\n"  # the first line of the .done flag of a hitlist whose search was stopped, then why
 
 
 class HitlistFailed(Exception):
     """The search or metadata query producing a hitlist failed, so what it holds is not its result."""
+
+
+class TooManyResults(BadRequest):
+    """A search stopped before its hits took more disk space than they may (see HitlistWriter). The readers of its
+    hitlist raise it too, saying why, which the web app tells the user (see refuse_hitlist)."""
+
+
+class HitlistWriter:
+    """The file a search writes its hits to (file, open), which stops it, raising TooManyResults, before they take more
+    than limit bytes (if not None), or more than the disk has left. A hit takes hit_bytes."""
+
+    def __init__(self, file, limit=None, hit_bytes=36):
+        self.file = file
+        self.name = getattr(file, "name", None)
+        self.limit = limit
+        self.hit_bytes = hit_bytes
+        self.written = 0
+
+    def write(self, data):
+        with memoryview(data) as view:
+            self.written += view.nbytes
+        if self.limit is not None and self.written > self.limit:
+            raise TooManyResults(
+                f"it finds more than {_in_words(self.limit // self.hit_bytes)} results, too many to keep. Narrow it "
+                "down: rarer words, a shorter distance, or fewer texts"
+            )
+        if self.written > _disk_left(self.file.fileno()):
+            raise TooManyResults(
+                "its results would take more disk space than the server has left. Narrow it down, or try again later"
+            )
+        return self.file.write(data)
+
+    def flush(self):
+        self.file.flush()
+
+    def tell(self):
+        return self.file.tell()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.file.close()
+
+
+def hitlist_writer(filename, limit=None, hit_bytes=36):
+    """The HitlistWriter of the hitlist at filename, created (or emptied)"""
+    return HitlistWriter(open(filename, "wb"), limit, hit_bytes)
+
+
+def _disk_left(fd):
+    """The bytes left (to its user) on the disk of the file open as fd"""
+    disk = os.fstatvfs(fd)
+    return disk.f_bavail * disk.f_frsize
+
+
+def _in_words(n):
+    """n as a reader takes it in at once: 166 million rather than 166,666,666"""
+    return f"{n // 10**6:,} million" if n >= 10**6 else f"{n:,}"
 
 
 def sort_key(value, ascii_conversion):
@@ -363,6 +424,30 @@ def fail_hitlist(filename, lock):
     finish_hitlist(filename, lock, FAILED)
 
 
+def refuse_hitlist(filename, lock, reason):
+    """Mark a hitlist whose search was stopped (see HitlistWriter), so that its readers raise TooManyResults saying
+    reason: those of the next requests for it too, rather than search again, until the hitlist cleanup removes it.
+    The hits written are replaced by an empty file, which gives their disk space back once their readers let go of
+    them (they follow the replacement: see HitList.update)."""
+    if lock is not None:
+        lock.hand_over()
+    try:
+        with open(filename + ".done", "w", encoding="utf8") as flag:
+            flag.write(REFUSED + reason)
+        # Only once flagged: until then, the empty file, unlocked, would pass for orphaned and be produced again
+        if lock is not None and lock.fd is not None and _same_file(lock.fd, filename):
+            tmp = f"{filename}.{os.urandom(8).hex()}.refused"
+            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+            os.replace(tmp, filename)
+            try:
+                os.remove(filename + ".total")
+            except FileNotFoundError:
+                pass
+    finally:
+        if lock is not None:
+            lock.release()
+
+
 def _read_flag(filename):
     """The content of a hitlist's .done flag, or None if it has none."""
     try:
@@ -569,6 +654,8 @@ class HitList(object):
                     if not being_produced(self.hitlist_fh):
                         if flag == FAILED:
                             raise HitlistFailed(f"producing {self.filename} failed")
+                        if flag.startswith(REFUSED):
+                            raise TooManyResults(flag[len(REFUSED) :])
                         self.done = True
                 elif self.produce is not None and time.monotonic() >= self.next_producer_check:
                     self.next_producer_check = time.monotonic() + 1

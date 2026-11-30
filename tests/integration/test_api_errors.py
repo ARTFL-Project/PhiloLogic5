@@ -1,6 +1,8 @@
 """Integration tests, through the web app, of requests with bad or missing parameters: a 400 or a 404 that says why,
 where they gave a 500."""
 
+import glob
+import os
 from pathlib import Path
 
 import pytest
@@ -61,6 +63,20 @@ class TestBadParameters:
         response = web(path, **params)
         assert response.status_code == status, response.text[:300]
         assert reason in response.json["description"]
+
+    def test_too_many_results(self, web, eltec_db_path, monkeypatch):
+        """A co-occurrence search whose hits take more than cooccurrence_hitlist_limit: refused, saying why, and so
+        are the next requests for it"""
+        from philologic.runtime import Query
+        from philologic.runtime.DB import DB
+
+        for path in glob.glob(os.path.join(DB(str(eltec_db_path)).hitlist_dir, "*")):
+            os.remove(path)
+        monkeypatch.setattr(Query, "cooccurrence_hitlist_limit", lambda: 44 * 1000)
+        for path in ("scripts/get_total_results.py", "reports/concordance.py"):
+            response = web(path, q="the man", method="sentence")
+            assert response.status_code == 400, response.text[:300]
+            assert "more than 1,000 results, too many to keep" in response.json["description"]
 
     @pytest.mark.parametrize("term", ["", "  "])
     def test_blank_autocomplete(self, web, term):

@@ -13,6 +13,7 @@ import regex as re
 
 from philologic.runtime import HitList
 from philologic.runtime.exceptions import BadRequest
+from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
 from philologic.runtime.lmdb_env import lmdb_env, mapped_file
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
 from philologic.runtime.word_properties import hits_with_properties
@@ -219,7 +220,7 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
     with lmdb_env(f"{db_path}/words.lmdb") as env:
-        with env.begin(buffers=True) as txn, open(hitlist_filename, "wb") as output_file:
+        with env.begin(buffers=True) as txn, HitList.hitlist_writer(hitlist_filename) as output_file:
             if len(words) == 1 and corpus is None and doc_order is None:
                 word = words[0]
                 with_properties = hits_with_properties(
@@ -332,9 +333,11 @@ COOCCURRENCE_METHODS = {
 
 def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures,
                 method, method_arg, overflow_words, object_level, corpus, lock, phrases=None, doc_sort=None):
-    """Run search in a background thread. Always finishes the hitlist: as failed if the search raises. phrases are
-    the number of groups of split each term of the query is (see phrase_lengths). With doc_sort, fields of documents
-    (see HitList.sorts_documents), its hits are written sorted by them."""
+    """Run search in a background thread. Always finishes the hitlist: as failed if the search raises, as refused if
+    it stops for having too many results (see HitList.HitlistWriter: a co-occurrence search's hits may take
+    cooccurrence_hitlist_limit bytes). phrases are the number of groups of split each term of the query is (see
+    phrase_lengths). With doc_sort, fields of documents (see HitList.sorts_documents), its hits are written sorted by
+    them."""
     # (multi_word_search imports this module)
     from philologic.runtime.multi_word_search import search_cooccurrences, search_phrase
 
@@ -357,8 +360,12 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
             ordered, exact, in_object = COOCCURRENCE_METHODS[method]
             search_cooccurrences(
                 db_path, filename, overflow_words, ordered, corpus=corpus, level=object_level if in_object else None,
-                max_distance=0 if in_object else span, exact_distance=exact, phrases=phrases, doc_order=doc_order
+                max_distance=0 if in_object else span, exact_distance=exact, phrases=phrases, doc_order=doc_order,
+                limit=cooccurrence_hitlist_limit(),
             )
+    except HitList.TooManyResults as refusal:
+        HitList.refuse_hitlist(filename, lock, str(refusal))
+        return
     except BaseException:
         # What it holds is not the result: don't let it pass for one, and have the next request search again
         HitList.fail_hitlist(filename, lock)
