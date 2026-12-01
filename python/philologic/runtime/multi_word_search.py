@@ -356,8 +356,8 @@ def _seek(hits, start, doc):
 
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _heap_less(heaps, a, b):
-    """Whether the form of heap slot a has its next hit before that of slot b: in an earlier document, or the same one
-    and it is the earlier form"""
+    """Whether heap slot a comes before slot b: by its key (heaps[0]), then its item (heaps[1]). A form's key is the
+    document of its next hit, a run's (see _merged) the byte offset of its next hit."""
     return heaps[0, a] < heaps[0, b] or (heaps[0, a] == heaps[0, b] and heaps[1, a] < heaps[1, b])
 
 
@@ -369,12 +369,12 @@ def _heap_swap(heaps, a, b):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _heap_push(heaps, base, size, doc, form):
-    """Add form, whose next hit is in doc, to the heap of the size slots from base (a binary min-heap: each slot before
-    the two after it, at 2i + 1 and 2i + 2); return its new size"""
+def _heap_push(heaps, base, size, key, item):
+    """Add item, of key, to the heap of the size slots from base (a binary min-heap: each slot before the two after it,
+    at 2i + 1 and 2i + 2); return its new size"""
     i = size
-    heaps[0, base + i] = doc
-    heaps[1, base + i] = form
+    heaps[0, base + i] = key
+    heaps[1, base + i] = item
     while i > 0:
         parent = (i - 1) // 2
         if not _heap_less(heaps, base + i, base + parent):
@@ -386,23 +386,29 @@ def _heap_push(heaps, base, size, doc, form):
 
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _heap_pop(heaps, base, size):
-    """Remove the first form of the heap of the size slots from base; return its new size"""
+    """Remove the first item of the heap of the size slots from base; return its new size"""
     size -= 1
     if size > 0:
         heaps[0, base] = heaps[0, base + size]
         heaps[1, base] = heaps[1, base + size]
-        i = 0
-        while True:
-            child = 2 * i + 1
-            if child >= size:
-                break
-            if child + 1 < size and _heap_less(heaps, base + child + 1, base + child):
-                child += 1
-            if not _heap_less(heaps, base + child, base + i):
-                break
-            _heap_swap(heaps, base + i, base + child)
-            i = child
+        _heap_sift(heaps, base, size)
     return size
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _heap_sift(heaps, base, size):
+    """Move the first item of the heap of the size slots from base (its key changed) to where it belongs"""
+    i = 0
+    while True:
+        child = 2 * i + 1
+        if child >= size:
+            break
+        if child + 1 < size and _heap_less(heaps, base + child + 1, base + child):
+            child += 1
+        if not _heap_less(heaps, base + child, base + i):
+            break
+        _heap_swap(heaps, base + i, base + child)
+        i = child
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -452,27 +458,29 @@ def _next_doc(addresses, lengths, group_start, cursors, heaps, state, rare, corp
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _merge_by_byte(hits_a, hits_b, out, start):
-    """Put hits_a and hits_b (each sorted by byte offset) in out from start, sorted by byte offset, those of hits_a
-    first on ties; return where they end"""
-    i, j, k = 0, 0, start
-    while i < hits_a.shape[0] and j < hits_b.shape[0]:
-        if hits_b[j, 8] < hits_a[i, 8]:
-            out[k] = hits_b[j]
-            j += 1
+def _merged(runs, total):
+    """The total hits of runs (each by byte offset), all of them by byte offset, those of the earlier runs first on
+    ties: in one pass, the runs in a heap by the byte offset of their next hit"""
+    heap = np.empty((2, len(runs)), np.int64)
+    at = np.empty(len(runs), np.int64)  # (each run's next hit, as an address, and where it ends)
+    end = np.empty(len(runs), np.int64)
+    size = 0
+    for k in range(len(runs)):
+        if len(runs[k]):
+            at[k] = runs[k].ctypes.data
+            end[k] = at[k] + 36 * len(runs[k])
+            size = _heap_push(heap, 0, size, np.int64(runs[k][0, 8]), k)
+    merged = np.empty((total, 9), np.uint32)
+    for i in range(total):
+        k = heap[1, 0]
+        merged[i] = _hits_at(at[k], 1)[0]
+        at[k] += 36
+        if at[k] < end[k]:
+            heap[0, 0] = _hits_at(at[k], 1)[0, 8]
+            _heap_sift(heap, 0, size)
         else:
-            out[k] = hits_a[i]
-            i += 1
-        k += 1
-    while i < hits_a.shape[0]:
-        out[k] = hits_a[i]
-        i += 1
-        k += 1
-    while j < hits_b.shape[0]:
-        out[k] = hits_b[j]
-        j += 1
-        k += 1
-    return k
+            size = _heap_pop(heap, 0, size)
+    return merged
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -518,7 +526,7 @@ def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc, cor
         if in_part:
             hits = _in_corpus(hits, corpus_rows, depth_starts)
     else:
-        # the hits of each form are a run: merge them two by two, the first runs straight from the index
+        # the hits of each form are a run: straight from the index, or those of them in the corpus
         f = heaps[2, base]
         runs = [_hits_at(addresses[f], 0)]  # (typed by its first element)
         runs.clear()
@@ -530,32 +538,7 @@ def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc, cor
                 run = _in_corpus(run, corpus_rows, depth_starts)
             runs.append(run)
             total += len(run)
-        merged = np.empty((total, 9), np.uint32)
-        other = np.empty((total, 9), np.uint32)
-        bounds = np.empty(len(runs) + 1, np.int64)
-        n_runs, k = 0, 0
-        for r in range(0, len(runs), 2):
-            bounds[n_runs] = k
-            if r + 1 < len(runs):
-                k = _merge_by_byte(runs[r], runs[r + 1], merged, k)
-            else:
-                k = _merge_by_byte(runs[r], runs[r][:0], merged, k)
-            n_runs += 1
-        bounds[n_runs] = k
-        while n_runs > 1:
-            n_merged, k = 0, 0
-            for r in range(0, n_runs, 2):
-                low = bounds[r]
-                if r + 1 < n_runs:
-                    k = _merge_by_byte(merged[low : bounds[r + 1]], merged[bounds[r + 1] : bounds[r + 2]], other, k)
-                else:
-                    k = _merge_by_byte(merged[low : bounds[r + 1]], merged[low:low], other, k)
-                bounds[n_merged] = low
-                n_merged += 1
-            bounds[n_merged] = k
-            n_runs = n_merged
-            merged, other = other, merged
-        hits = merged
+        hits = _merged(runs, total)
     _past_doc(addresses, lengths, cursors, heaps, state, g, base, n_forms)
     return hits
 
