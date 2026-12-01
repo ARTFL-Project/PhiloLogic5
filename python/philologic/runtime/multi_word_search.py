@@ -551,18 +551,32 @@ def _whole_doc(doc, whole_docs):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _hits_from(hits, start, corpus_rows, o, depth, past):
-    """The first of hits from start (in text order) not before object o of corpus_rows (its first depth ids); with
-    past, nor within it"""
-    low, high = start, hits.shape[0]
+def _hits_from(hits, start, rows, o, depth, past):
+    """The first of hits from start (in text order) not before the text object of rows[o] (its first depth ids); with
+    past, nor within it: by galloping, as _seek"""
+    n = hits.shape[0]
+    if start >= n or not _before_object(hits, start, rows, o, depth, past):
+        return start
+    low, step = start, 1  # hits[low] is before
+    while low + step < n and _before_object(hits, low + step, rows, o, depth, past):
+        low += step
+        step *= 2
+    high = min(low + step, n)  # hits[high] is not, if there is one
+    low += 1
     while low < high:
         middle = (low + high) // 2
-        order = _compare_sentences(hits, middle, corpus_rows, o, depth)
-        if order < 0 or (past and order == 0):
+        if _before_object(hits, middle, rows, o, depth, past):
             low = middle + 1
         else:
             high = middle
     return low
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _before_object(hits, i, rows, o, depth, past):
+    """Whether hits[i] is before the text object of rows[o] (its first depth ids); with past, or within it"""
+    order = _compare_sentences(hits, i, rows, o, depth)
+    return order < 0 or (past and order == 0)
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -1518,182 +1532,55 @@ def _phrase_match_doc(runs, group_runs, rare_group_idx, out_cols):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _cooc_match_doc_two_groups(w1_hits, w2_hits, cooc_slice,
-                                cooc_order, max_distance, exact_distance, dedup, start, room):
-    """Find co-occurring pairs of two word groups within the same text object in one document.
-
-    Computes sentence boundaries for the smaller group, then binary-searches
-    the larger group for matching sentence ranges. From the hit start of the smaller group (that of a sentence), and
-    only until room pairs are made, at the end of a sentence: returns the pairs, and where to start for the next ones,
-    -1 if there are none.
-
-    Args:
-        w1_hits: Group 0's hits for this document (N1 x 9, sorted by byte_offset)
-        w2_hits: Group 1's hits for this document (N2 x 9, sorted by byte_offset)
-        cooc_slice: Number of columns defining the text object (6=sent, 5=para)
-        cooc_order: Whether group 0 must precede group 1
-        max_distance: Max word distance (0=no limit)
-        exact_distance: If True, distance must equal max_distance
-        dedup: Whether the same pair can come out twice (see _groups_overlap)
-
-    Returns:
-        Output array (M x 11, uint32) of valid co-occurrence pairs
-    """
-    n1 = len(w1_hits)
-    n2 = len(w2_hits)
-
-    if n1 == 0 or n2 == 0:
-        return np.empty((0, 11), dtype=np.uint32), -1
-
-    # Determine which group to scan for sentences (smaller) vs binary search (larger)
-    if n1 <= n2:
-        scan_hits = w1_hits
-        search_hits = w2_hits
-        scan_is_w1 = True
-    else:
-        scan_hits = w2_hits
-        search_hits = w1_hits
-        scan_is_w1 = False
-
-    n_scan = len(scan_hits)
-    n_search = len(search_hits)
-
-    # Pre-allocate output (will grow if needed)
-    max_out = n_scan * 4
-    if max_out < 64:
-        max_out = 64
-    output = np.empty((max_out, 11), dtype=np.uint32)
+def _cooc_match_doc_two_groups(
+    w1_hits, w2_hits, cooc_slice, cooc_order, max_distance, exact_distance, dedup, start, room
+):
+    """The pairs of a hit of each of two word groups (their hits in a document, each by byte offset) in a text object
+    (their first cooc_slice ids: 6 a sentence, 5 a paragraph): with cooc_order, group 0's first; with max_distance, at
+    most that many words apart (with exact_distance, exactly); with dedup, each once (see _groups_overlap). The text
+    objects of the group with fewer hits are gone through, the other's hits in each found by search: from the hit
+    start of that group (that of a text object), until room pairs are made, at the end of a text object. Returns the
+    pairs, each the hit of its earlier word, then the position and byte offset of the later one, and where to start
+    for the next ones, -1 if there are none."""
+    scan_is_w1 = len(w1_hits) <= len(w2_hits)
+    scan, other = (w1_hits, w2_hits) if scan_is_w1 else (w2_hits, w1_hits)
+    output = np.empty((max(64, 4 * len(scan)), 11), dtype=np.uint32)
     out_idx = 0
-
-    # Process each unique sentence in scan_hits
-    s = start
-    while s < n_scan:
-        if out_idx >= room and s > start:  # (one sentence at least, whatever the room)
+    if len(other) == 0:
+        return output[:0], -1
+    s, low = start, 0
+    while s < len(scan):
+        if out_idx >= room and s > start:  # (one text object at least, whatever the room)
             return output[:out_idx], s
-        # Current sentence ID
-        sent = scan_hits[s, :cooc_slice]
-
-        # Find end of this sentence in scan_hits
-        s_end = s + 1
-        while s_end < n_scan:
-            same = True
-            for c in range(cooc_slice):
-                if scan_hits[s_end, c] != sent[c]:
-                    same = False
-                    break
-            if not same:
-                break
-            s_end += 1
-
-        # Binary search for lower bound of this sentence in search_hits
-        lo = 0
-        hi = n_search
-        while lo < hi:
-            mid = (lo + hi) // 2
-            cmp = 0
-            for c in range(cooc_slice):
-                if search_hits[mid, c] < sent[c]:
-                    cmp = -1
-                    break
-                elif search_hits[mid, c] > sent[c]:
-                    cmp = 1
-                    break
-            if cmp < 0:
-                lo = mid + 1
-            else:
-                hi = mid
-        search_start = lo
-
-        # Binary search for upper bound
-        lo2 = search_start
-        hi2 = n_search
-        while lo2 < hi2:
-            mid = (lo2 + hi2) // 2
-            cmp = 0
-            for c in range(cooc_slice):
-                if search_hits[mid, c] < sent[c]:
-                    cmp = -1
-                    break
-                elif search_hits[mid, c] > sent[c]:
-                    cmp = 1
-                    break
-            if cmp <= 0:
-                lo2 = mid + 1
-            else:
-                hi2 = mid
-        search_end = lo2
-
-        # Produce all valid pairs from this sentence
-        if search_start < search_end:
-            sent_output_start = out_idx
-
-            for si in range(s, s_end):
-                for sj in range(search_start, search_end):
-                    # Map back to w1/w2
-                    if scan_is_w1:
-                        pos1 = scan_hits[si, 7]
-                        pos2 = search_hits[sj, 7]
-                    else:
-                        pos1 = search_hits[sj, 7]
-                        pos2 = scan_hits[si, 7]
-
-                    # Check ordering constraint
-                    if cooc_order:
-                        if pos1 >= pos2:
-                            continue
-                    else:
-                        if pos1 == pos2:
-                            continue
-
-                    # Check distance constraint
-                    if max_distance > 0:
-                        if pos1 > pos2:
-                            dist = pos1 - pos2
-                        else:
-                            dist = pos2 - pos1
-                        if exact_distance:
-                            if dist != max_distance:
-                                continue
-                        else:
-                            if dist > max_distance:
-                                continue
-
-                    # Build output row: earlier by position first
-                    if scan_is_w1:
-                        if pos1 < pos2:
-                            first_hit = scan_hits[si]
-                            second_hit = search_hits[sj]
-                        else:
-                            first_hit = search_hits[sj]
-                            second_hit = scan_hits[si]
-                    else:
-                        if pos1 < pos2:
-                            first_hit = search_hits[sj]
-                            second_hit = scan_hits[si]
-                        else:
-                            first_hit = scan_hits[si]
-                            second_hit = search_hits[sj]
-
-                    # Grow output if needed
-                    if out_idx >= max_out:
-                        max_out *= 2
-                        new_output = np.empty((max_out, 11), dtype=np.uint32)
-                        for i in range(out_idx):
-                            for c2 in range(11):
-                                new_output[i, c2] = output[i, c2]
-                        output = new_output
-
+        s_end = _hits_from(scan, s + 1, scan, s, cooc_slice, True)
+        low = _hits_from(other, low, scan, s, cooc_slice, False)
+        high = _hits_from(other, low, scan, s, cooc_slice, True)
+        object_start = out_idx
+        for si in range(s, s_end):
+            for oi in range(low, high):
+                scan_pos, other_pos = np.int64(scan[si, 7]), np.int64(other[oi, 7])
+                if scan_pos == other_pos or (cooc_order and (scan_pos > other_pos) == scan_is_w1):
+                    continue
+                if max_distance > 0:
+                    distance = abs(scan_pos - other_pos)
+                    if distance > max_distance or (exact_distance and distance != max_distance):
+                        continue
+                if out_idx == output.shape[0]:
+                    output = _room(output, out_idx, 1)
+                if scan_pos < other_pos:  # (the hit of the earlier word, then the later one's position and offset)
                     for c in range(9):
-                        output[out_idx, c] = first_hit[c]
-                    output[out_idx, 9] = second_hit[7]
-                    output[out_idx, 10] = second_hit[8]
-                    out_idx += 1
-
-            if dedup:
-                out_idx = _drop_repeated_rows(output, sent_output_start, out_idx)
-
+                        output[out_idx, c] = scan[si, c]
+                    output[out_idx, 9] = other[oi, 7]
+                    output[out_idx, 10] = other[oi, 8]
+                else:
+                    for c in range(9):
+                        output[out_idx, c] = other[oi, c]
+                    output[out_idx, 9] = scan[si, 7]
+                    output[out_idx, 10] = scan[si, 8]
+                out_idx += 1
+        if dedup:
+            out_idx = _drop_repeated_rows(output, object_start, out_idx)
         s = s_end
-
     return output[:out_idx], -1
 
 
