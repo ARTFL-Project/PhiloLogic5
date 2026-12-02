@@ -1984,7 +1984,7 @@ class Loader:
         from philologic.utils.compact_index import replace_old_index  # (it imports this module)
 
         print(f"{time.ctime()}: Writing the word index...", flush=True)
-        print(f"{time.ctime()}: {replace_old_index(cls.destination, cls.cores)}", flush=True)
+        print(f"{time.ctime()}: {replace_old_index(cls.destination, cls.cores, cls.overflow_words)}", flush=True)
 
     def finish(self):
         """Write important runtime information to the database directory"""

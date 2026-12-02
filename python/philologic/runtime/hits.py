@@ -16,6 +16,12 @@ A value (an LMDB value, or an overflow file) of n hits in b blocks, little-endia
     block, each field's offsets one after the other; then 4 zero bytes (4 bytes are read at any offset) and zeros to a
     multiple of 8 bytes. A field of a hit is read from its block's record (one cache line) and the payload.
 
+The value of a key whose hits are those of another but some (a word's hits of its most common value of an attribute:
+all its hits but those of its other values, see utils/compact_index.py) is n | 1 << 63 (uint64), the number m of the
+other's hits it hasn't (uint64), their indexes there (m uint32, in order), zeros to a multiple of 8 bytes, then the
+other's key in UTF-8 and zeros to a multiple of 8 bytes (see derived_value). Searches read the other's hits, but those
+(see Hits, and the skips of a layout).
+
 A hitlist has 9 uint32 a hit, as the index before this one did (words.lmdb): the sentence's 6 ids (doc, div1, div2,
 div3, para, sent), then the page, the position and the byte offset (see rows).
 """
@@ -39,6 +45,7 @@ SENTENCES = os.path.join("collocations", "sent_keys_native.npy")
 DOC_SENTENCES = os.path.join("collocations", "doc_sentences.npy")  # each document's first sentence (see doc_starts)
 DIVISION_IDS = os.path.join("collocations", "division_ids.npy")  # each division's ids (see division_tables)
 CONVERTER = "python3 -m philologic.utils.compact_index"
+DERIVED = 1 << 63  # of the number of hits a value starts with: the value is made of others' (see derived_value)
 
 POS_BITS = 24  # of a key, the position; the rest, the sentence's row
 POS_MASK = np.uint64((1 << POS_BITS) - 1)
@@ -68,29 +75,42 @@ class MissingIndex(RuntimeError):
 
 
 class Hits:
-    """The hits of a value of the index (data, a uint64 array: see the module's doc) from hit start on"""
+    """The hits of a value of the index (data, a uint64 array: see the module's doc) from hit start on, but those at
+    skips if any (their indexes, a uint32 array, in order: see index_hits). A hit's index is its place in the value."""
 
-    __slots__ = ("data", "n", "start")
+    __slots__ = ("data", "n", "start", "skips", "length")
 
-    def __init__(self, data, n, start=0):
+    def __init__(self, data, n, start=0, skips=None):
         self.data = data
         self.n = n
         self.start = start
+        self.length = n - start
+        if skips is not None and len(skips):
+            self.length -= len(skips) - _skips_before(skips, start)
+        else:
+            skips = None
+        self.skips = skips
 
     def __len__(self):
-        return self.n - self.start
+        return self.length
+
+    def index_of(self, k):
+        """The index of the hit after the first k of these (n if none)"""
+        if self.skips is None:
+            return min(self.n, self.start + k)
+        return _index_after(self.skips, self.start, k, self.n)
 
     def __getitem__(self, index):
         """the hits from a later one on (index a slice [i:]), or none ([0:0])"""
         if index.stop is not None:
             assert index.start in (0, None) and index.stop == 0
             return Hits(self.data, self.n, self.n)
-        return Hits(self.data, self.n, min(self.n, self.start + (index.start or 0)))
+        return Hits(self.data, self.n, self.index_of(index.start or 0), self.skips)
 
 
 def stored(value):
     """The Hits of a value of the index (bytes-like), not copied, unless it isn't aligned for uint64 (small values in
-    LMDB's pages)"""
+    LMDB's pages); of a value made of another's (see derived_value), n has its DERIVED bit (see derived_hits)"""
     data = np.frombuffer(value, dtype=np.uint64)
     if not data.flags.aligned:
         data = data.copy()
@@ -109,7 +129,73 @@ def value_bytes(hits):
 
 def stored_count(value):
     """The number of hits of a value of the index (bytes-like, its first 8 bytes at least)"""
-    return int.from_bytes(bytes(value[:8]), "little")
+    return int.from_bytes(bytes(value[:8]), "little") & ~DERIVED
+
+
+def is_derived(value):
+    """Whether a value of the index is made of others (see derived_value)"""
+    return bool(int.from_bytes(bytes(value[:8]), "little") & DERIVED)
+
+
+def derived_value(n, base, skips):
+    """The value of a key whose n hits are those of the key base but those at skips (their indexes there, in order: a
+    word's hits of its most common value of an attribute, see utils/compact_index.py)"""
+    skips = np.ascontiguousarray(skips, dtype=np.uint32)
+    head = np.array([n | DERIVED, len(skips)], dtype=np.uint64).tobytes()
+    base = base.encode("utf8")
+    return head + skips.tobytes() + bytes(-4 * len(skips) % 8) + base + bytes(-len(base) % 8)
+
+
+def index_hits(value_of, key):
+    """The Hits of a key of the index, None if it has none. value_of(key): the value the index has under a key
+    (bytes-like), None if none. Those of a value made of another's (see derived_value) are the other's, but its skips:
+    nothing is copied."""
+    value = value_of(key)
+    if value is None or len(value) == 0:
+        return None
+    hits = stored(value)
+    return hits if hits.n < DERIVED else derived_hits(hits.data, value_of, key)
+
+
+def derived_hits(data, value_of, key):
+    """The Hits of a value made of another's (see derived_value): data, the value as stored gives it; value_of, key:
+    see index_hits"""
+    m = int(data[1])
+    at = 16 + 4 * m + (-4 * m % 8)
+    base = data.view(np.uint8)[at:].tobytes().rstrip(b"\0").decode("utf8")
+    base_value = value_of(base)
+    hits = None if base_value is None or len(base_value) == 0 else stored(base_value)
+    if hits is None or hits.n >= DERIVED:
+        raise ValueError(f"{key}: the index has no hits of {base} of its own")
+    return Hits(hits.data, hits.n, 0, data.view(np.uint32)[4 : 4 + m])
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _skips_before(skips, i):
+    """How many of skips (in order) are before i: by binary search"""
+    low, high = 0, len(skips)
+    while low < high:
+        middle = (low + high) >> 1
+        if np.int64(skips[middle]) < i:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _index_after(skips, start, k, n):
+    """The index of the hit after the first k from start of a value of n hits, but those at skips (see Hits): by
+    binary search of the first skip after it, among those after start"""
+    low = first = _skips_before(skips, start)  # (the first skip from start on)
+    high = len(skips)
+    while low < high:  # the first skip j with more than k hits kept before it: skips[j] - start - (j - first) > k
+        middle = (low + high) >> 1
+        if np.int64(skips[middle]) - start - (middle - first) <= k:
+            low = middle + 1
+        else:
+            high = middle
+    return min(n, start + k + low - first)
 
 
 def overflow_count(path):
@@ -248,11 +334,49 @@ def layout(address):
 
 @numba.jit(nopython=True, cache=True, nogil=True)
 def layouts(addresses):
-    """The layout of the value at each address, a (4, n) int64 array (see layout)"""
-    out = np.empty((4, len(addresses)), dtype=np.int64)
+    """The layout of the value at each address, a (6, n) int64 array (see layout), and where the indexes of the hits
+    to skip are (rows 4 and 5: their address and number, none here, see set_skips)"""
+    out = np.zeros((6, len(addresses)), dtype=np.int64)
     for f in range(len(addresses)):
         out[0, f], out[1, f], out[2, f], out[3, f] = layout(addresses[f])
     return out
+
+
+def set_skips(lay, f, hits):
+    """In the layout of the values of Hits (lay[:, f] for hits), where the indexes of the hits to skip are, if any (see
+    Hits): they must stay readable while the layout is used"""
+    if hits.skips is not None:
+        lay[4, f] = hits.skips.ctypes.data
+        lay[5, f] = len(hits.skips)
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def skip_at(lay, f, j):
+    """The index of the jth hit of value f of layout lay to skip"""
+    return np.int64(load_u32(lay[4, f] + 4 * j))
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def skips_from(lay, f, i):
+    """Which of the hits of value f of layout lay to skip is the first that is hit i or after it (their number if
+    none): by binary search"""
+    low, high = 0, lay[5, f]
+    while low < high:
+        middle = (low + high) >> 1
+        if skip_at(lay, f, middle) < i:
+            low = middle + 1
+        else:
+            high = middle
+    return low
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def skips_in(lay, f, start, end):
+    """Whether some of the hits start to end of value f of layout lay are to be skipped"""
+    if lay[5, f] == 0:
+        return False
+    j = skips_from(lay, f, start)
+    return j < lay[5, f] and skip_at(lay, f, j) < end
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -302,12 +426,16 @@ def write_row_at(out, r, division_ids, lay, f, i):
 
 @numba.jit(nopython=True, cache=True, nogil=True)
 def rows_at(lay, f, start, end, division_ids, out, first_row):
-    """The hitlist rows of hits start to end of the value of layout lay[:, f] in out, from its row first_row: block
-    after block, each field read as 4 bytes masked to its block's width"""
+    """The hitlist rows of hits start to end of the value of layout lay[:, f] but those to skip (see set_skips) in out,
+    from its row first_row: block after block, each field read as 4 bytes masked to its block's width, the hits of a
+    block up to the next to skip at a time. Returns the row after them."""
     n = lay[0, f]
     keys = lay[1, f]
     r = first_row
     divisions = division_ids.ctypes.data
+    n_skips = lay[5, f]
+    j = skips_from(lay, f, start) if n_skips else 0
+    skip = skip_at(lay, f, j) if j < n_skips else end  # (the next hit to skip)
     for b in range(start >> BLOCK_BITS, (end + BLOCK - 1) >> BLOCK_BITS):
         b0 = b << BLOCK_BITS
         in_block = min(BLOCK, n - b0)
@@ -325,23 +453,32 @@ def rows_at(lay, f, start, end, division_ids, out, first_row):
         v_div, v_byte = load_u32(record + MINIMUMS + 4 * DIVISION), load_u32(record + MINIMUMS + 4 * BYTE)
         v_page, v_para = load_u32(record + MINIMUMS + 4 * PAGE), load_u32(record + MINIMUMS + 4 * PARA)
         v_sent = load_u32(record + MINIMUMS + 4 * SENT)
-        for i in range(max(start, b0), min(end, b0 + in_block)):
-            j = i - b0
-            if j + PREFETCH_HITS < in_block:  # (the division of a hit further on, fetched into the cache)
-                ahead = v_div + (load_u32_unaligned(p_div + (j + PREFETCH_HITS) * w_div) & m_div)
-                _prefetch(divisions + 16 * np.int64(ahead))
-            d = np.int64(v_div + (load_u32_unaligned(p_div + j * w_div) & m_div))
-            key = load_u64(keys + 8 * i)
-            out[r, 0] = np.uint32(division_ids[d, 0] >> S32)
-            out[r, 1] = np.uint32(division_ids[d, 0] & M32)
-            out[r, 2] = np.uint32(division_ids[d, 1] >> S32)
-            out[r, 3] = np.uint32(division_ids[d, 1] & M32)
-            out[r, 4] = np.uint32(v_para + (load_u32_unaligned(p_para + j * w_para) & m_para))
-            out[r, 5] = np.uint32(v_sent + (load_u32_unaligned(p_sent + j * w_sent) & m_sent))
-            out[r, 6] = np.uint32(v_page + (load_u32_unaligned(p_page + j * w_page) & m_page))
-            out[r, 7] = np.uint32(key & POS_MASK)
-            out[r, 8] = np.uint32(v_byte + (load_u32_unaligned(p_byte + j * w_byte) & m_byte))
-            r += 1
+        i, stop = max(start, b0), min(end, b0 + in_block)
+        while i < stop:
+            to = min(stop, skip)
+            for h in range(i, to):
+                k = h - b0
+                if k + PREFETCH_HITS < in_block:  # (the division of a hit further on, fetched into the cache)
+                    ahead = v_div + (load_u32_unaligned(p_div + (k + PREFETCH_HITS) * w_div) & m_div)
+                    _prefetch(divisions + 16 * np.int64(ahead))
+                d = np.int64(v_div + (load_u32_unaligned(p_div + k * w_div) & m_div))
+                key = load_u64(keys + 8 * h)
+                out[r, 0] = np.uint32(division_ids[d, 0] >> S32)
+                out[r, 1] = np.uint32(division_ids[d, 0] & M32)
+                out[r, 2] = np.uint32(division_ids[d, 1] >> S32)
+                out[r, 3] = np.uint32(division_ids[d, 1] & M32)
+                out[r, 4] = np.uint32(v_para + (load_u32_unaligned(p_para + k * w_para) & m_para))
+                out[r, 5] = np.uint32(v_sent + (load_u32_unaligned(p_sent + k * w_sent) & m_sent))
+                out[r, 6] = np.uint32(v_page + (load_u32_unaligned(p_page + k * w_page) & m_page))
+                out[r, 7] = np.uint32(key & POS_MASK)
+                out[r, 8] = np.uint32(v_byte + (load_u32_unaligned(p_byte + k * w_byte) & m_byte))
+                r += 1
+            i = to
+            if to == skip and to < stop:  # (past the hit to skip, to the next)
+                i += 1
+                j += 1
+                skip = skip_at(lay, f, j) if j < n_skips else end
+    return r
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -383,8 +520,10 @@ def bytes_into(lay, f, start, end, out, at):
 
 
 def hits_layout(hits):
-    """The layout of a Hits' value, as the kernels take it (a (4, 1) array: see layouts)"""
-    return layouts(np.array([hits.data.ctypes.data], dtype=np.int64))
+    """The layout of a Hits' value, as the kernels take it (a (6, 1) array: see layouts)"""
+    lay = layouts(np.array([hits.data.ctypes.data], dtype=np.int64))
+    set_skips(lay, 0, hits)
+    return lay
 
 
 def rows(hits, division_ids):
@@ -396,7 +535,7 @@ def rows(hits, division_ids):
 
 
 def keys_of(hits):
-    """The keys of Hits (a view)"""
+    """The keys of the hits of a Hits' value from its start, those to skip too (a view)"""
     return hits.data[1 + hits.start : 1 + hits.n]
 
 
@@ -481,7 +620,11 @@ def hits_of(keys, fields):
 
 
 def subset(hits, keep):
-    """The Hits of those of hits where keep (a boolean array over them) is True"""
+    """The Hits of those of hits where keep (a boolean array over the hits of keys_of(hits)) is True, but those to
+    skip"""
+    if hits.skips is not None:
+        keep = keep.copy()
+        keep[hits.skips[_skips_before(hits.skips, hits.start) :].astype(np.int64) - hits.start] = False
     index = np.flatnonzero(keep).astype(np.uint64) + np.uint64(hits.start)
     return Hits(gather(hits_layout(hits), index), len(index))
 

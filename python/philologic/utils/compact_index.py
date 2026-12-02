@@ -3,7 +3,10 @@ data/hits.lmdb and data/overflow_hits, about 15 bytes a hit, and the small table
 (collocations/doc_sentences.npy and division_ids.npy), from data/words.lmdb and data/overflow_words, 36 bytes a hit,
 which are left as they are (remove them once the database is searched with the new index). The hits of every key are
 checked: made back into rows, they are those of the old index. A key's hits out of order (as for some lemmas with a
-space of old loads) are sorted, and reported. Databases that have the index are left alone, unless --force is given.
+space of old loads) are sorted, and reported. A word's (or a lemma's) hits of its most common value of an attribute
+(aimer:pos:VERB) are stored as those of the word but those of its other values (their indexes among the word's),
+once checked to be the same (see derive_common_values). Databases that have the index are left alone, unless --force
+is given.
 It needs the database's collocation arrays (data/collocations, see extras/migrate.py), and takes about as much space
 again as half of the old index. Run it as a user who can write the databases' data directories; --cores, the
 processes it converts in (4 by default).
@@ -15,8 +18,10 @@ import os
 import shutil
 import sys
 import time
+from contextlib import contextmanager
 
 import lmdb
+import numba
 import numpy as np
 
 from philologic.loadtime.Loader import merge_indexes, open_index
@@ -29,10 +34,17 @@ from philologic.runtime.hits import (
     ROW_COLUMNS,
     SENTENCES,
     compact,
+    derived_value,
     division_tables,
     doc_starts,
     hits_of,
+    index_hits,
+    keys_of,
+    overflow_count,
+    overflow_name,
     rows,
+    stored_count,
+    subset,
     value_bytes,
 )
 from philologic.utils.processes import process_pool
@@ -42,6 +54,9 @@ OLD_OVERFLOW_DIR = "overflow_words"
 COMMIT_BYTES = 256 * 1024 * 1024  # stored in a part of the index per transaction
 PART_DIR = "compact_index_parts.tmp"  # (in the data directory, removed once done)
 PARTS_PER_CORE = 8  # parts of the keys, by the bytes of their hits: a part per core would leave cores idle at the end
+# A word's hits of a value of an attribute are stored as the word's but some if they are at least this share of them:
+# searches then read at most 1 / DERIVED_SHARE as many hits as they would of their own (see derivable)
+DERIVED_SHARE = 0.95
 
 
 class ConversionError(RuntimeError):
@@ -143,6 +158,223 @@ def key_ranges(index_path, n_parts):
     return list(zip(firsts, firsts[1:] + [None]))
 
 
+@contextmanager
+def _values(index, overflow, overflow_words):
+    """The value of each key of an index (its LMDB database, and its dir of overflow files), as hits.index_hits reads
+    them: a function of the key, valid in the context"""
+    env = lmdb.open(index, readonly=True, lock=False)
+    try:
+        with env.begin(buffers=True) as txn:
+
+            def value_of(key):
+                if key in overflow_words:
+                    path = os.path.join(overflow, overflow_name(key))
+                    return np.memmap(path, dtype=np.uint8, mode="r") if os.path.exists(path) else None
+                return txn.get(key.encode("utf8"))
+
+            yield value_of
+    finally:
+        env.close()
+
+
+def _entries(txn, overflow, overflow_words):
+    """The keys (bytes) of an index (txn: of its LMDB database), in order, each with its number of hits and the size of
+    its value: those of the database, and those of the overflow files (overflow_words, in the dir overflow), which
+    searches read rather than the database's"""
+    files = sorted(key.encode("utf8") for key in overflow_words)
+
+    def file_entry(key):
+        path = os.path.join(overflow, overflow_name(key.decode("utf8")))
+        if os.path.exists(path):
+            yield key, overflow_count(path), os.path.getsize(path)
+
+    j = 0
+    for key, value in txn.cursor():
+        key = bytes(key)
+        while j < len(files) and files[j] < key:
+            yield from file_entry(files[j])
+            j += 1
+        if j < len(files) and files[j] == key:
+            continue  # (with the file, next)
+        yield key, stored_count(value), len(value)
+    for key in files[j:]:
+        yield from file_entry(key)
+
+
+def value_groups(entries):
+    """The keys of a word's (or a lemma's) hits of each value of an attribute, word by word and attribute by
+    attribute, when there are as many as the word's (each of its hits has a value): (word, its number of hits, [(key,
+    number of hits, size) of each value]), from the keys of an index (entries, see _entries). Such a key is the word, a
+    colon, the attribute, a colon and the value: it comes after the word, among the keys which start with it then a
+    character before the colon (of other words, and of their values). It is a key of the longest word it starts with
+    then a colon."""
+    stack = []  # (key, number of hits, {attribute: values}) of keys which start with the one before
+
+    def complete(word, n, attributes):
+        for values in attributes.values():
+            if n and sum(value[1] for value in values) == n:
+                yield word, n, values
+
+    for key, n, size in entries:
+        while stack:
+            word = stack[-1][0]
+            if key.startswith(word) and key[len(word) : len(word) + 1] <= b":":
+                break
+            yield from complete(*stack.pop())
+        for word, _, attributes in reversed(stack):
+            if key[len(word) : len(word) + 1] == b":":
+                attribute, colon, _ = key[len(word) + 1 :].partition(b":")
+                if colon and attribute:
+                    attributes.setdefault(attribute, []).append((key, n, size))
+                break
+        stack.append((key, n, {}))
+    while stack:
+        yield from complete(*stack.pop())
+
+
+def derived_size(n_word, n, word):
+    """The size of the value of a key of n of the n_word hits of word, made of word's (see hits.derived_value)"""
+    skips, base = n_word - n, len(word.encode("utf8"))
+    return 16 + 4 * skips + (-4 * skips % 8) + base + (-base % 8)
+
+
+def derivable(groups):
+    """The keys of groups (see value_groups) whose hits could be those of their word but some: of each, the value with
+    most hits (the first of them), if they are at least DERIVED_SHARE of the word's, what its value would be (see
+    hits.derived_value) is smaller than its own, and the word's hits can be told apart by uint32 indexes. (word, key,
+    other values' keys, number of hits)."""
+    for word, n_word, values in groups:
+        top = max(range(len(values)), key=lambda i: (values[i][1], -i))
+        key, n, size = values[top]
+        word = word.decode("utf8")
+        if n >= DERIVED_SHARE * n_word and n_word <= 1 << 32 and derived_size(n_word, n, word) < size:
+            yield word, key.decode("utf8"), [value[0].decode("utf8") for i, value in enumerate(values) if i != top], n
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _indexes(keys, others, out, at):
+    """The indexes among keys (sorted) of others (sorted), found by galloping on from the last, in out from at: returns
+    where they end there, -1 if some key of others isn't among keys"""
+    n = len(keys)
+    i = 0
+    for j in range(len(others)):
+        key = others[j]
+        if i < n and keys[i] < key:
+            low, step = i, 1  # keys[low] < key
+            while low + step < n and keys[low + step] < key:
+                low += step
+                step <<= 1
+            i, high = low + 1, min(low + step, n)
+            while i < high:
+                middle = (i + high) >> 1
+                if keys[middle] < key:
+                    i = middle + 1
+                else:
+                    high = middle
+        if i == n or keys[i] != key:
+            return -1
+        out[at] = i
+        at += 1
+        i += 1
+    return at
+
+
+def check_derived(index, overflow, overflow_words, candidates):
+    """The candidates (see derivable) whose hits are their word's but those of its other values, as searches read them
+    (hits.index_hits), value for value: (their index among the candidates, their value)"""
+    good = []
+    with _values(index, overflow, overflow_words) as value_of:
+        for c, (word, key, others, n) in enumerate(candidates):
+            hits = index_hits(value_of, word)
+            other_hits = [index_hits(value_of, other) for other in others]
+            if hits is None or any(other is None for other in other_hits):
+                continue
+            other_keys = [keys_of(other) for other in other_hits]
+            skips = np.empty(sum(len(keys) for keys in other_keys), np.int64)
+            at = 0
+            for keys in other_keys:
+                at = _indexes(keys_of(hits), keys, skips, at)
+                if at < 0:  # (a hit of another value isn't one of the word's)
+                    break
+            if at < 0:
+                continue
+            skips = np.sort(skips) if len(other_keys) > 1 else skips
+            if len(skips) > 1 and not (skips[1:] > skips[:-1]).all():  # (a hit of two values)
+                continue
+            derived = derived_value(n, word, skips)
+            hits = index_hits(lambda k: derived if k == key else value_of(k), key)
+            whole = subset(hits, np.ones(hits.n - hits.start, np.bool_))  # (made into a value of its own)
+            if len(hits) == n and np.array_equal(whole.data, np.frombuffer(value_of(key), dtype=np.uint64)):
+                good.append((c, derived))
+    return good
+
+
+def derive_common_values(index, overflow, overflow_words, cores, new_index, new_overflow):
+    """Write a copy of an index (its LMDB database, and its dir of overflow files, those of overflow_words) at new_index
+    and new_overflow, but for a word's (or a lemma's) hits of its most common value of an attribute: those of the word
+    but those of its other values, their indexes among the word's stored instead (see hits.derived_value), where every
+    hit of the word has a value, its value would be smaller so, and they are the same, value for value. Returns the
+    number of such keys, and of their hits."""
+    env = lmdb.open(index, readonly=True, lock=False)
+    with env.begin(buffers=True) as txn:
+        candidates = list(derivable(value_groups(_entries(txn, overflow, overflow_words))))
+    env.close()
+    # Checked in parts of about as many hits
+    target = max(1, sum(candidate[3] for candidate in candidates) // (cores * PARTS_PER_CORE))
+    parts, part, part_hits = [], [], 0
+    for candidate in candidates:
+        part.append(candidate)
+        part_hits += candidate[3]
+        if part_hits >= target:
+            parts.append(part)
+            part, part_hits = [], 0
+    if part:
+        parts.append(part)
+    del candidates
+    derived = {}
+    with process_pool(cores) as pool:
+        jobs = [pool.submit(check_derived, index, overflow, overflow_words, part) for part in parts]
+        for part, job in zip(parts, jobs):
+            for c, value in job.result():
+                derived[part[c][1].encode("utf8")] = value
+    del parts
+    # The copy: the database's values in key order (no compacting needed), and the files, linked when they're the same
+    old_env = lmdb.open(index, readonly=True, lock=False)
+    new_env = lmdb.open(new_index, map_size=2 * 1024 * 1024 * 1024 * 1024, sync=False)
+    with old_env.begin(buffers=True) as old_txn:
+        txn = new_env.begin(write=True)
+        uncommitted = 0
+        for key, value in old_txn.cursor():
+            value = derived.get(bytes(key), value)
+            if uncommitted + len(value) > COMMIT_BYTES and uncommitted:
+                txn.commit()
+                txn = new_env.begin(write=True)
+                uncommitted = 0
+            txn.put(key, value, append=True)
+            uncommitted += len(key) + len(value)
+        txn.commit()
+    old_env.close()
+    new_env.sync(True)
+    new_env.close()
+    os.mkdir(new_overflow)
+    files = {key.encode("utf8") for key in overflow_words}
+    files = {overflow_name(key.decode("utf8")): value for key, value in derived.items() if key in files}
+    for name in sorted(os.listdir(overflow)):
+        if name in files:
+            with open(os.path.join(new_overflow, name), "wb") as output:
+                output.write(files[name])
+        else:
+            os.link(os.path.join(overflow, name), os.path.join(new_overflow, name))
+    return len(derived), sum(stored_count(value) for value in derived.values())
+
+
+def overflow_keys(db_path):
+    """The keys of the overflow files of a database (its data directory), as its db.locals.py has them"""
+    from philologic.Config import DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER, Config
+
+    return set(Config(os.path.join(db_path, "db.locals.py"), DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER).overflow_words)
+
+
 def _remove(path):
     if os.path.isdir(path):
         shutil.rmtree(path)
@@ -150,15 +382,16 @@ def _remove(path):
         os.remove(path)
 
 
-def convert(db_path, cores):
-    """Write the index of a database (its data directory) in the new format, beside the old. Returns what was done."""
+def convert(db_path, cores, overflow_words=None):
+    """Write the index of a database (its data directory) in the new format, beside the old. overflow_words: the keys
+    of its overflow files, if not those of its db.locals.py. Returns what was done."""
     started = time.time()
     index = os.path.join(db_path, INDEX)
     tmp_index = f"{index}.tmp"
     overflow = os.path.join(db_path, OVERFLOW_DIR)
     tmp_overflow = f"{overflow}.tmp"
     part_dir = os.path.join(db_path, PART_DIR)
-    for path in (tmp_index, tmp_overflow, part_dir):
+    for path in (tmp_index, tmp_overflow, part_dir, f"{tmp_index}.derived", f"{tmp_overflow}.derived"):
         _remove(path)
     os.mkdir(tmp_overflow)
     os.mkdir(part_dir)
@@ -199,6 +432,15 @@ def convert(db_path, cores):
         merge_indexes(part_paths, tmp_index)
     finally:
         _remove(part_dir)
+    # A word's hits of its most common value of an attribute: its own, but those of its other values
+    if overflow_words is None:
+        overflow_words = overflow_keys(db_path)
+    n_derived, derived_hits = derive_common_values(
+        tmp_index, tmp_overflow, overflow_words, cores, f"{tmp_index}.derived", f"{tmp_overflow}.derived"
+    )
+    for path in (tmp_index, tmp_overflow):
+        _remove(path)
+        os.rename(f"{path}.derived", path)
     # The index last: a database with it is converted
     _remove(overflow)
     os.rename(tmp_overflow, overflow)
@@ -220,7 +462,8 @@ def convert(db_path, cores):
     new_size = size(index) + size(overflow)
     summary = (
         f"{n_keys:,} keys and {len(overflow_names):,} overflow files, {n_hits:,} hits: {old_size / 2**30:.2f} GiB -> "
-        f"{new_size / 2**30:.2f} GiB ({new_size / max(1, n_hits):.1f} bytes a hit), in {time.time() - started:.0f}s"
+        f"{new_size / 2**30:.2f} GiB ({new_size / max(1, n_hits):.1f} bytes a hit), in {time.time() - started:.0f}s; "
+        f"{n_derived:,} keys' hits made of others' ({derived_hits:,} hits)"
     )
     if sorted_keys:
         shown = ", ".join(sorted_keys[:20]) + (" ..." if len(sorted_keys) > 20 else "")
@@ -228,10 +471,10 @@ def convert(db_path, cores):
     return summary
 
 
-def replace_old_index(db_path, cores):
+def replace_old_index(db_path, cores, overflow_words=None):
     """Write the index of a database (its data directory) in the new format, and remove the old one (as a load does
-    once it built it). Returns what was done."""
-    summary = convert(db_path, cores)
+    once it built it). overflow_words: see convert. Returns what was done."""
+    summary = convert(db_path, cores, overflow_words)
     _remove(os.path.join(db_path, OLD_INDEX))
     _remove(os.path.join(db_path, OLD_OVERFLOW_DIR))
     return summary

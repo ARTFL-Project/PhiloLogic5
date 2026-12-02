@@ -29,18 +29,26 @@ from philologic.runtime.hits import (
     SENT,
     DIVISION,
     bytes_into,
+    derived_value,
     doc_from,
     doc_key,
     doc_of,
     field_at,
+    hits_layout,
     hits_of,
+    index_hits,
     index_path,
     key_at,
     layouts,
     load_u64,
     locations_at,
     rows_at,
+    set_skips,
+    skip_at,
+    skips_from,
+    skips_in,
     tables,
+    value_bytes,
     write_row_at,
 )
 from philologic.runtime.HitList import HitlistWriter, hitlist_writer
@@ -101,12 +109,16 @@ class _Forms:
         self.starts, self.division_ids = tables[0], tables[1]
         self.arrays = [hits for arrays in group_arrays for hits in arrays]
         n = len(self.arrays)
-        addresses = []
+        addresses, skipping = [], []
         for f, hits in enumerate(self.arrays):
             addresses.append(hits.data.ctypes.data)
+            if hits.skips is not None:  # (hits not to read: see hits.Hits)
+                skipping.append(f)
             if f % 1024 == 1023:  # (thousands of forms: let a reader waiting for its first page have the GIL)
                 time.sleep(0)
         self.lay = layouts(np.array(addresses, dtype=np.int64).reshape(n))
+        for f in skipping:
+            set_skips(self.lay, f, self.arrays[f])
         self.firsts = np.fromiter((hits.start for hits in self.arrays), dtype=np.int64, count=n)
         self.group_start = np.cumsum([0] + [len(arrays) for arrays in group_arrays]).astype(np.int64)
         self.cursors = self.firsts.copy()  # where each form's hits were left
@@ -594,24 +606,28 @@ def _past_doc(lay, cursors, heaps, state, g, base, n_forms, starts, doc):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _group_doc_hits(lay, cursors, heaps, state, g, base, doc, starts, division_ids, corpus_rows, depth_starts, in_part):
+def _group_doc_hits(
+    lay, cursors, heaps, state, g, base, doc, starts, division_ids, corpus_rows, depth_starts, in_part, skips=False
+):
     """The hits in doc of group g (whose forms have the slots of heaps from base; doc is its next document), moving its
     forms past them: their keys, references (none: those of the form f from its hit first), f and first (see the
     comment above _Forms). Those of one form if only one has some there, else those of all, sorted by byte offset,
     form after form on ties (as a stable sort of them form after form: each form's are in order already). With
-    in_part, only those within the corpus objects corpus_rows (see _in_corpus): each form's, before they are merged."""
+    in_part, only those within the corpus objects corpus_rows (see _kept): each form's, before they are merged. Not
+    those a form is to skip (see hits.set_skips), unless with skips those of one form, not in_part: then they are
+    there (see _doc_skips)."""
     n_forms, total = _doc_forms(lay, cursors, heaps, state, g, base, doc, starts)
     f = heaps[2, base]
     if n_forms == 1:
         first, end = cursors[f], heaps[3, base]
         keys = _keys_at(lay[1, f] + 8 * first, end - first)
         refs = _no_refs()
-        if in_part:
-            keys, refs = _in_corpus(lay, keys, _no_refs(), f, first, division_ids, corpus_rows, depth_starts, doc)
+        if in_part or (not skips and skips_in(lay, f, first, end)):
+            keys, refs = _kept(lay, keys, f, first, division_ids, corpus_rows, depth_starts, doc, in_part)
             first = 0
     else:
         # the hits of each form are a run, one after the other (bounds): straight from the index, or those of them in
-        # the corpus
+        # the corpus, but those to skip
         run_keys = np.empty(total, np.uint64)
         run_refs = np.empty(total, np.uint64)
         run_bytes = np.empty(total, np.uint32)
@@ -620,9 +636,9 @@ def _group_doc_hits(lay, cursors, heaps, state, g, base, doc, starts, division_i
             f = heaps[2, base + k]
             first, end = cursors[f], heaps[3, base + k]
             r = bounds[k]
-            if in_part:
+            if in_part or skips_in(lay, f, first, end):
                 keys = _keys_at(lay[1, f] + 8 * first, end - first)
-                keys, refs = _in_corpus(lay, keys, _no_refs(), f, first, division_ids, corpus_rows, depth_starts, doc)
+                keys, refs = _kept(lay, keys, f, first, division_ids, corpus_rows, depth_starts, doc, in_part)
                 for i in range(len(keys)):
                     run_keys[r + i] = keys[i]
                     run_refs[r + i] = refs[i]
@@ -721,20 +737,66 @@ def _corpus_keep(lay, n, refs, f, first, division_ids, corpus_rows, depth_starts
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _in_corpus(lay, keys, refs, f, first, division_ids, corpus_rows, depth_starts, doc):
-    """Those of a document's hits of a group (keys, refs, f, first: see the comment above _Forms; of document doc, in
-    text order) within one of the corpus objects corpus_rows (see _corpus_keep): their keys and references"""
+def _skip(keep, lay, f, first):
+    """Set keep (over hits first... of form f) to False for the hits form f is to skip (see hits.set_skips)"""
+    end = first + keep.shape[0]
+    j = skips_from(lay, f, first)
+    while j < lay[5, f]:
+        i = skip_at(lay, f, j)
+        if i >= end:
+            break
+        keep[i - first] = False
+        j += 1
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _doc_skips(lay, refs, f, first, n):
+    """Which of the hits form f is to skip (see hits.set_skips) are among a document's n hits of a group (refs, f,
+    first: see the comment above _Forms), a range of them: (from, to) (none if they have references: see
+    _group_doc_hits)"""
+    if len(refs) or lay[5, f] == 0:
+        return 0, 0
+    return skips_from(lay, f, first), skips_from(lay, f, first + n)
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _skip_from(lay, f, first, j, end, i):
+    """The first of the hits to skip j to end of form f (see _doc_skips) that is hit i of a document's hits (from its
+    hit first) or after it"""
+    while j < end and skip_at(lay, f, j) - first < i:
+        j += 1
+    return j
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _skipped(lay, f, i):
+    """Whether hit i of form f is one it is to skip (see hits.set_skips)"""
+    if lay[5, f] == 0:
+        return False
+    j = skips_from(lay, f, i)
+    return j < lay[5, f] and skip_at(lay, f, j) == i
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _kept(lay, keys, f, first, division_ids, corpus_rows, depth_starts, doc, in_part):
+    """Those of a document's hits of form f (keys, from its hit first: of document doc, in text order) it isn't to
+    skip (see hits.set_skips), with in_part only those within one of the corpus objects corpus_rows (see
+    _corpus_keep): their keys and references"""
     n = keys.shape[0]
-    keep = _corpus_keep(lay, n, refs, f, first, division_ids, corpus_rows, depth_starts, doc)
+    if in_part:
+        keep = _corpus_keep(lay, n, _no_refs(), f, first, division_ids, corpus_rows, depth_starts, doc)
+    else:
+        keep = np.ones(n, np.bool_)
+    _skip(keep, lay, f, first)
     n_kept = keep.sum()
     kept_keys = np.empty(n_kept, np.uint64)
     kept_refs = np.empty(n_kept, np.uint64)
+    form = np.uint64(f) << REF_SHIFT
     row = 0
     for i in range(n):
         if keep[i]:
-            form, index = _hit(refs, f, first, i)
             kept_keys[row] = keys[i]
-            kept_refs[row] = (np.uint64(form) << REF_SHIFT) | np.uint64(index)
+            kept_refs[row] = form | np.uint64(first + i)
             row += 1
     return kept_keys, kept_refs
 
@@ -765,12 +827,13 @@ def _append(out, n_out, rows):
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _form_rows(out, r, lay, f, first, end, division_ids, corpus_rows, depth_starts, doc, in_part):
     """The rows of hits first to end of form f (of document doc), with in_part only those within the corpus objects
-    (see _corpus_keep), in out from its row r (out has room for all): returns the row after them"""
+    (see _corpus_keep), but those to skip (see hits.set_skips), in out from its row r (out has room for all): returns
+    the row after them"""
     if not in_part:
-        rows_at(lay, f, first, end, division_ids, out, r)
-        return r + end - first
+        return rows_at(lay, f, first, end, division_ids, out, r)
     n = end - first
     keep = _corpus_keep(lay, n, _no_refs(), f, first, division_ids, corpus_rows, depth_starts, doc)
+    _skip(keep, lay, f, first)
     i = 0
     while i < n:  # (each range of kept hits block after block)
         if not keep[i]:
@@ -974,11 +1037,11 @@ def _two_groups_docs(lay, group_start, cursors, heaps, state, rare, starts, divi
             in_part = len(corpus_rows) > 0 and not _whole_doc(doc, whole_docs)
             keys1, refs1, f1, first1 = _group_doc_hits(
                 lay, cursors, heaps, state, 0, group_start[0], doc, starts, division_ids, corpus_rows, depth_starts,
-                in_part
+                in_part, True
             )
             keys2, refs2, f2, first2 = _group_doc_hits(
                 lay, cursors, heaps, state, 1, group_start[1], doc, starts, division_ids, corpus_rows, depth_starts,
-                in_part
+                in_part, True
             )
             state[-1] = 0
         hits, next_part = _cooc_match_doc_two_groups(
@@ -1014,7 +1077,7 @@ def _n_groups_docs(lay, group_start, cursors, heaps, state, rare, starts, divisi
             group_hits = [
                 _group_doc_hits(
                     lay, cursors, heaps, state, g, group_start[g], doc, starts, division_ids, corpus_rows,
-                    depth_starts, in_part
+                    depth_starts, in_part, True
                 )
                 for g in range(n_groups)
             ]
@@ -1169,22 +1232,27 @@ def _common_sentence_hits(group_hits, cooc_slice, lay, division_ids):
 
     group_hits has the hits of a document of each group (see the comment above _Forms), each group's in text order.
     Returns their rows group after group, the offset of each group, the number of hits of each group in each common
-    sentence (groups x sentences), and the number of sentences, as _process_n_groups_numba takes them."""
+    sentence (groups x sentences), and the number of sentences, as _process_n_groups_numba takes them. A group's hits
+    its form is to skip (see _doc_skips) are left out: a sentence where they are all a group has isn't common."""
     n_groups = len(group_hits)
     in_sentence = cooc_slice >= 6  # (a sentence's hits: those of its row, found from the keys)
     # Each group's keys, references, form and first hit, read at their addresses (an array of a list is counted each
     # time it is read)
     places = np.empty((6, n_groups), dtype=np.int64)
+    skipping = False  # (whether some group has hits to skip: only then looked for)
     for g in range(n_groups):
         keys, refs, f, first = group_hits[g]
         places[0, g], places[1, g] = keys.ctypes.data, keys.shape[0]
         places[2, g], places[3, g] = refs.ctypes.data, refs.shape[0]
         places[4, g], places[5, g] = f, first
+        j, end_j = _doc_skips(lay, refs, f, first, keys.shape[0])
+        skipping = skipping or end_j > j
     pos = np.zeros(n_groups, dtype=np.int64)
     end = places[1].copy()
     most = end.min()  # no more common sentences than the hits of the group with the fewest
     run_start = np.empty((n_groups, most), dtype=np.int64)
     run_length = np.empty((n_groups, most), dtype=np.int64)
+    run_kept = run_length if not skipping else np.empty((n_groups, most), dtype=np.int64)  # (but those to skip)
     n_sentences = 0
     exhausted = most == 0
     while not exhausted:
@@ -1225,6 +1293,17 @@ def _common_sentence_hits(group_hits, cooc_slice, lay, division_ids):
             run_length[g, n_sentences] = pos[g] - start
             if pos[g] == end[g]:
                 exhausted = True
+        if skipping:
+            common_one = True
+            for g in range(n_groups):
+                start, n = run_start[g, n_sentences], run_length[g, n_sentences]
+                f, first = places[4, g], places[5, g]
+                if places[3, g] == 0 and lay[5, f] > 0:
+                    n -= skips_from(lay, f, first + start + n) - skips_from(lay, f, first + start)
+                run_kept[g, n_sentences] = n
+                common_one = common_one and n > 0
+            if not common_one:
+                continue
         n_sentences += 1
     offsets = np.empty(n_groups, dtype=np.int64)
     sizes = np.empty((n_groups, n_sentences), dtype=np.int64)
@@ -1232,20 +1311,20 @@ def _common_sentence_hits(group_hits, cooc_slice, lay, division_ids):
     for g in range(n_groups):
         offsets[g] = n_rows
         for k in range(n_sentences):
-            sizes[g, k] = run_length[g, k]
-            n_rows += run_length[g, k]
+            sizes[g, k] = run_kept[g, k]
+            n_rows += run_kept[g, k]
     common = np.empty((n_rows, ROW_COLUMNS), dtype=np.uint32)
     row = 0
     for g in range(n_groups):
         refs, f, first = _keys_at(places[2, g], places[3, g]), places[4, g], places[5, g]
         for k in range(n_sentences):
             start, n = run_start[g, k], run_length[g, k]
-            if len(refs) == 0:  # (those of one form: block after block)
-                rows_at(lay, f, first + start, first + start + n, division_ids, common, row)
+            if len(refs) == 0:  # (those of one form: block after block, but those to skip)
+                row = rows_at(lay, f, first + start, first + start + n, division_ids, common, row)
             else:
                 for i in range(start, start + n):
                     _write_row(common, row + i - start, division_ids, lay, refs, f, first, i)
-            row += n
+                row += n
     return common, offsets, sizes, n_sentences
 
 
@@ -1701,7 +1780,8 @@ def _phrase_match_doc(runs, group_runs, rare_group_idx, out_cols, lay, division_
     as any other's). For each hit of the rarest group, the position of each other group's word follows, and a search
     of its keys (by sentence and position) finds it. A hit has the 9 columns of the first word's hit, then the
     position and byte offset of each other's; one hit is kept of identical ones in a row (of a word under several of
-    its group's keys)."""
+    its group's keys). Those runs straight from the index don't have the hits their form is to skip (see
+    hits.set_skips)."""
     n_groups = len(group_runs) - 1
     rare_run = group_runs[rare_group_idx]
     rare_keys = _keys_at(runs[0, rare_run], runs[2, rare_run])
@@ -1738,6 +1818,8 @@ def _phrase_match_doc(runs, group_runs, rare_group_idx, out_cols, lay, division_
                 at = _seek(keys, cursors[k], key)
                 cursors[k] = at
                 if at < len(keys) and keys[at] == key:
+                    if runs[1, k] == 0 and _skipped(lay, runs[3, k], runs[4, k] + at):  # (straight from the index)
+                        continue
                     matched_runs[g] = k
                     matched_indices[g] = at
                     found = True
@@ -1828,12 +1910,17 @@ def _cooc_match_doc_two_groups(
     search: from the hit start of that group (that of a text object), until room pairs are made, at the end of a text
     object. Returns the pairs, each the hit of its earlier word, then the position and byte offset of the later one,
     and where to start for the next ones, -1 if there are none. The rows of a text object's hits are made once, if it
-    has pairs (in a sentence, the ids of the sentence once)."""
-    scan_is_w1 = len(keys1) <= len(keys2)
+    has pairs (in a sentence, the ids of the sentence once). A group's hits its form is to skip (see _doc_skips) are
+    never in pairs."""
+    j1, end1 = _doc_skips(lay, refs1, f1, first1, len(keys1))
+    j2, end2 = _doc_skips(lay, refs2, f2, first2, len(keys2))
+    scan_is_w1 = len(keys1) - (end1 - j1) <= len(keys2) - (end2 - j2)
     if scan_is_w1:
         sk, sr, sf, s0, ok, orf, of, o0 = keys1, refs1, f1, first1, keys2, refs2, f2, first2
+        ps, s_end_skips, po, o_end_skips = j1, end1, j2, end2
     else:
         sk, sr, sf, s0, ok, orf, of, o0 = keys2, refs2, f2, first2, keys1, refs1, f1, first1
+        ps, s_end_skips, po, o_end_skips = j2, end2, j1, end1
     output = np.empty((max(64, 4 * len(sk)), ROW_COLUMNS + 2), dtype=np.uint32)
     scan_rows = np.empty((16, ROW_COLUMNS), np.uint32)
     other_rows = np.empty((16, ROW_COLUMNS), np.uint32)
@@ -1841,8 +1928,9 @@ def _cooc_match_doc_two_groups(
     in_sentence = cooc_slice >= 6
     first_column = 6 if in_sentence else 0  # (of the rows of hits: before it, those of the sentence)
     out_idx = 0
-    if len(ok) == 0:
+    if len(ok) == o_end_skips - po:
         return output[:0], -1
+    skipping = s_end_skips > ps or o_end_skips > po  # (hits to skip: only then looked for)
     s, low = start, 0
     while s < len(sk):
         if out_idx >= room and s > start:  # (one text object at least, whatever the room)
@@ -1859,13 +1947,32 @@ def _cooc_match_doc_two_groups(
             high = _objects_from(lay, ok, orf, of, o0, low, o + np.uint64(1), cooc_slice)
         object_start = out_idx
         has_pairs = False
-        for si in range(s, s_end):
-            for oi in range(low, high):
-                if _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
-                    has_pairs = True
+        if not skipping:
+            for si in range(s, s_end):
+                for oi in range(low, high):
+                    if _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
+                        has_pairs = True
+                        break
+                if has_pairs:
                     break
-            if has_pairs:
-                break
+        else:  # (the same, but the hits to skip)
+            ps = _skip_from(lay, sf, s0, ps, s_end_skips, s)
+            po = _skip_from(lay, of, o0, po, o_end_skips, low)
+            sj = ps
+            for si in range(s, s_end):
+                if sj < s_end_skips and skip_at(lay, sf, sj) - s0 == si:
+                    sj += 1
+                    continue
+                oj = po
+                for oi in range(low, high):
+                    if oj < o_end_skips and skip_at(lay, of, oj) - o0 == oi:
+                        oj += 1
+                        continue
+                    if _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
+                        has_pairs = True
+                        break
+                if has_pairs:
+                    break
         if not has_pairs:
             s = s_end
             continue
@@ -1878,27 +1985,58 @@ def _cooc_match_doc_two_groups(
             _write_row(sentence, 0, division_ids, lay, sr, sf, s0, s)
         _rows_into(scan_rows, lay, division_ids, sk, sr, sf, s0, s, s_end, in_sentence)
         _rows_into(other_rows, lay, division_ids, ok, orf, of, o0, low, high, in_sentence)
-        for si in range(s, s_end):
-            scan_pos = np.int64(sk[si] & POS_MASK)
-            for oi in range(low, high):
-                if not _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
+        if not skipping:
+            for si in range(s, s_end):
+                scan_pos = np.int64(sk[si] & POS_MASK)
+                for oi in range(low, high):
+                    if not _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
+                        continue
+                    other_pos = np.int64(ok[oi] & POS_MASK)
+                    if out_idx == output.shape[0]:
+                        output = _room(output, out_idx, 1)
+                    if scan_pos < other_pos:  # (the hit of the earlier word, then the later one's position, offset)
+                        for c in range(first_column, ROW_COLUMNS):
+                            output[out_idx, c] = scan_rows[si - s, c]
+                        output[out_idx, 9] = np.uint32(other_pos)
+                        output[out_idx, 10] = other_rows[oi - low, 8]
+                    else:
+                        for c in range(first_column, ROW_COLUMNS):
+                            output[out_idx, c] = other_rows[oi - low, c]
+                        output[out_idx, 9] = np.uint32(scan_pos)
+                        output[out_idx, 10] = scan_rows[si - s, 8]
+                    for c in range(first_column):
+                        output[out_idx, c] = sentence[0, c]
+                    out_idx += 1
+        else:  # (the same, but the hits to skip)
+            sj = ps
+            for si in range(s, s_end):
+                if sj < s_end_skips and skip_at(lay, sf, sj) - s0 == si:
+                    sj += 1
                     continue
-                other_pos = np.int64(ok[oi] & POS_MASK)
-                if out_idx == output.shape[0]:
-                    output = _room(output, out_idx, 1)
-                if scan_pos < other_pos:  # (the hit of the earlier word, then the later one's position and offset)
-                    for c in range(first_column, ROW_COLUMNS):
-                        output[out_idx, c] = scan_rows[si - s, c]
-                    output[out_idx, 9] = np.uint32(other_pos)
-                    output[out_idx, 10] = other_rows[oi - low, 8]
-                else:
-                    for c in range(first_column, ROW_COLUMNS):
-                        output[out_idx, c] = other_rows[oi - low, c]
-                    output[out_idx, 9] = np.uint32(scan_pos)
-                    output[out_idx, 10] = scan_rows[si - s, 8]
-                for c in range(first_column):
-                    output[out_idx, c] = sentence[0, c]
-                out_idx += 1
+                scan_pos = np.int64(sk[si] & POS_MASK)
+                oj = po
+                for oi in range(low, high):
+                    if oj < o_end_skips and skip_at(lay, of, oj) - o0 == oi:
+                        oj += 1
+                        continue
+                    if not _is_pair(sk[si], ok[oi], scan_is_w1, cooc_order, max_distance, exact_distance):
+                        continue
+                    other_pos = np.int64(ok[oi] & POS_MASK)
+                    if out_idx == output.shape[0]:
+                        output = _room(output, out_idx, 1)
+                    if scan_pos < other_pos:  # (the hit of the earlier word, then the later one's position, offset)
+                        for c in range(first_column, ROW_COLUMNS):
+                            output[out_idx, c] = scan_rows[si - s, c]
+                        output[out_idx, 9] = np.uint32(other_pos)
+                        output[out_idx, 10] = other_rows[oi - low, 8]
+                    else:
+                        for c in range(first_column, ROW_COLUMNS):
+                            output[out_idx, c] = other_rows[oi - low, c]
+                        output[out_idx, 9] = np.uint32(scan_pos)
+                        output[out_idx, 10] = scan_rows[si - s, 8]
+                    for c in range(first_column):
+                        output[out_idx, c] = sentence[0, c]
+                    out_idx += 1
         if dedup:
             out_idx = _drop_repeated_rows(output, object_start, out_idx)
         s = s_end
@@ -2027,3 +2165,10 @@ def warm_up():
     rows_at(layouts(np.array([first.data.ctypes.data], dtype=np.int64)), 0, 0, 2, division_ids,
             np.empty((2, ROW_COLUMNS), dtype=np.uint32), 0)
     _partial_merge_first_n([first, second], EARLY_FLUSH_HITS, starts)
+    # (a word's hits of its most common value of an attribute, another's but some, from the read-only values of the
+    # index: see index_hits)
+    values = {"a": memoryview(value_bytes(hits_of(keys, fields)))}
+    values["b"] = memoryview(derived_value(3, "a", np.array([1], dtype=np.uint32)))
+    derived = index_hits(values.get, "b")
+    rows_at(hits_layout(derived), 0, 0, 4, division_ids, np.empty((4, ROW_COLUMNS), dtype=np.uint32), 0)
+    _partial_merge_first_n([derived, second], EARLY_FLUSH_HITS, starts)

@@ -25,11 +25,12 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
     _common_sentence_hits,
     _cooc_match_doc_two_groups,
     _groups_overlap,
-    _in_corpus,
+    _kept,
     _n_groups_docs,
     _no_hits,
     _no_sentences,
     _one_group_docs,
+    _phrase_docs,
     _process_n_groups_numba,
     _process_n_groups_within,
     _search_docs,
@@ -408,9 +409,7 @@ def test_hits_in_a_corpus():
         tables = Tables([hits])
         compact_hits = as_hits(hits, tables)
         lay = layout_of([compact_hits])
-        _, refs = _in_corpus(
-            lay, keys_of(compact_hits), np.empty(0, np.uint64), 0, 0, tables.division_ids, rows, depth_starts, 2
-        )
+        _, refs = _kept(lay, keys_of(compact_hits), 0, 0, tables.division_ids, rows, depth_starts, 2, True)
         assert np.array_equal(ref_rows(lay, refs, tables), hits[np.array(within, dtype=bool)])
 
 
@@ -439,6 +438,75 @@ def test_first_hits_of_the_forms_of_a_word():
         assert sum(taken) == len(first)
         assert all(np.array_equal(r, a[t:]) for a, r, t in zip(arrays, rest, taken))
         assert all(np.array_equal(first[first[:, 7] == form], a[:t]) for form, (a, t) in enumerate(zip(arrays, taken)))
+
+
+def derived(rows, drop, tables):
+    """The Hits of the hits of rows but those of drop (a boolean array over them) as the index has those of a word's
+    most common value of an attribute: the word's (all of rows), but those to skip (see hits.index_hits)"""
+    whole = as_hits(rows, tables)
+    return Hits(whole.data, whole.n, 0, np.flatnonzero(drop).astype(np.uint32))
+
+
+def random_text(rng, n_forms):
+    """The hitlist rows of each of n_forms forms in a few documents of a few sentences (each word one form's at most),
+    in divisions of a few sentences each"""
+    arrays = [[] for _ in range(n_forms)]
+    for doc in range(1, int(rng.integers(2, 7))):
+        byte = 0
+        for sent in range(1, int(rng.integers(2, 9))):
+            for pos in range(1, int(rng.integers(2, 12))):
+                byte += int(rng.integers(1, 20))
+                form = int(rng.integers(0, n_forms + 2))
+                if form < n_forms:
+                    arrays[form].append([doc, sent // 3 + 1, 1, 1, 1, sent, doc, pos, byte])
+    return [np.array(a, dtype=np.uint32).reshape(-1, 9) for a in arrays]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_groups", [1, 2, 3])
+def test_searches_of_forms_with_hits_to_skip(n_groups):
+    """Searches of words some of whose forms have hits to skip (a word's hits of its most common value of an attribute:
+    the word's but some, see hits.index_hits) find what they find in those hits stored as they are, with a corpus
+    (of documents and divisions) or not, and so do the first hits of a word's forms"""
+    rng = np.random.default_rng(11 + n_groups)
+    for _ in range(150):
+        forms_per_group = [int(rng.integers(1, 4)) for _ in range(n_groups)]
+        arrays = random_text(rng, sum(forms_per_group))
+        drops = [rng.random(len(a)) < (0.4 if rng.random() < 0.6 else 0) for a in arrays]
+        if any(not (~d).any() for d in drops):  # (a form without hits left isn't searched)
+            continue
+        tables = Tables(arrays)
+        with_skips = [derived(a, d, tables) for a, d in zip(arrays, drops)]
+        stored = [as_hits(a[~d], tables) for a, d in zip(arrays, drops)]
+        bounds = np.cumsum([0] + forms_per_group)
+        groups = [lambda forms, g=g: [forms[f] for f in range(bounds[g], bounds[g + 1])] for g in range(n_groups)]
+        docs = sorted(set(rng.integers(1, 6, 3).tolist()))
+        whole = [[d, 0, 0, 0, 0, 0, 0] for d in docs[:1]]
+        parts = [[d, int(rng.integers(1, 4)), 0, 0, 0, 0, 0] for d in docs[1:]]
+        n_first = int(rng.integers(1, 40))
+        for corpus in (None, np.unique(np.array(whole + parts, np.uint32), axis=0)):
+            found = []
+            for forms in (with_skips, stored):
+                grouped = [group(forms) for group in groups]
+                out = io.BytesIO()
+                if n_groups == 1:
+                    _search_docs(out, _one_group_docs, _Forms(grouped, tables.small), corpus, 9)
+                    first, rest = _partial_merge_first_n(grouped[0], n_first, tables.starts)
+                    out.write(hit_rows(first, tables.division_ids).tobytes())
+                    for hits in rest:
+                        out.write(np.uint32(len(hits)).tobytes() + hit_rows(hits, tables.division_ids).tobytes())
+                elif n_groups == 2:
+                    for order, distance, exact in ((False, 3, False), (True, 0, False), (False, 2, True)):
+                        _search_docs(out, _two_groups_docs, _Forms(grouped, tables.small), corpus, 11, 6, order,
+                                     distance, exact, False, pending=_no_hits(2))
+                    _search_docs(out, _phrase_docs, _Forms(grouped, tables.small), corpus, 11)
+                else:
+                    for order, distance in ((False, 0), (True, 4), (False, 3)):
+                        _search_docs(out, _n_groups_docs, _Forms(grouped, tables.small), corpus, 13, 6, order,
+                                     distance, False, None, 0, False, pending=_no_sentences(3))
+                    _search_docs(out, _phrase_docs, _Forms(grouped, tables.small), corpus, 13)
+                found.append(out.getvalue())
+            assert found[0] == found[1]
 
 
 def in_parts(kernel, room, *args):

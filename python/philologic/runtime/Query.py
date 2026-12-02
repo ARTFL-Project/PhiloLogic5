@@ -16,6 +16,7 @@ from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
 from philologic.runtime.hits import (
     BYTE,
+    DERIVED,
     INDEX,
     ROW_COLUMNS,
     ROW_SHIFT,
@@ -25,6 +26,7 @@ from philologic.runtime.hits import (
     field_at,
     gather,
     hits_layout,
+    derived_hits,
     index_path,
     key_at,
     layouts,
@@ -32,7 +34,9 @@ from philologic.runtime.hits import (
     overflow_file,
     rows,
     rows_at,
-    stored,
+    set_skips,
+    skip_at,
+    skips_from,
     tables,
 )
 from philologic.runtime.lmdb_env import lmdb_env
@@ -55,15 +59,29 @@ def _load_word_arrays(db_path, txn, words, overflow_words):
     return arrays
 
 
+def _stored_value(db_path, txn, key, overflow_words):
+    """The value the index has under a key, None if none: its LMDB value, or its overflow file"""
+    if key not in overflow_words:
+        return txn.get(key.encode("utf8"))
+    return overflow_file(db_path, key)
+
+
 def _stored_hits(db_path, txn, word, overflow_words):
     """The Hits the index has under a key (see hits.py), None if none: zero-copy views of its LMDB value, or of its
-    overflow file"""
+    overflow file (those of another key, but some, if its value is made of the other's: see hits.derived_hits)"""
     if word not in overflow_words:
-        buffer = txn.get(word.encode("utf8"))
-        if not buffer:
+        value = txn.get(word.encode("utf8"))
+        if not value:
             return None
-        return stored(buffer)
-    return stored(overflow_file(db_path, word))
+    else:
+        value = overflow_file(db_path, word)
+    data = np.frombuffer(value, dtype=np.uint64)  # (as hits.stored)
+    if not data.flags.aligned:
+        data = data.copy()
+    n = int(data[0])
+    if n < DERIVED:
+        return Hits(data, n)
+    return derived_hits(data, lambda key: _stored_value(db_path, txn, key, overflow_words), word)
 
 
 def _word_hits(db_path, txn, word, overflow_words):
@@ -79,19 +97,29 @@ def _word_hits(db_path, txn, word, overflow_words):
 
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _first_hits(lay, firsts, takes, starts):
-    """The first takes[f] hits of each value f of layouts lay from hit firsts[f]: each one's (document, byte offset), as
-    doc << 32 | byte, and its reference (f << 40 | its index), value after value"""
+    """The first takes[f] hits of each value f of layouts lay from hit firsts[f], but those to skip (see
+    hits.set_skips): each one's (document, byte offset), as doc << 32 | byte, and its reference (f << 40 | its index),
+    value after value"""
     total = takes.sum()
     order = np.empty(total, dtype=np.uint64)
     refs = np.empty(total, dtype=np.uint64)
     r = 0
     for f in range(lay.shape[1]):
         doc = doc_of(starts, key_at(lay, f, firsts[f])) if takes[f] else 0
-        for i in range(firsts[f], firsts[f] + takes[f]):
+        j = skips_from(lay, f, firsts[f])
+        i = firsts[f]
+        taken = 0
+        while taken < takes[f]:
+            if j < lay[5, f] and skip_at(lay, f, j) == i:
+                i += 1
+                j += 1
+                continue
             doc = doc_from(starts, key_at(lay, f, i), doc)  # (a value's hits are in order)
             order[r] = (np.uint64(doc) << np.uint64(32)) | field_at(lay, f, i, BYTE)
             refs[r] = (np.uint64(f) << np.uint64(40)) | np.uint64(i)
             r += 1
+            i += 1
+            taken += 1
     return order, refs
 
 
@@ -113,7 +141,12 @@ def _partial_merge_first_n(arrays, n, starts):
         return no_hits(), [arr[0:0] for arr in arrays]
     if len(forms) > n:
         first_keys = np.fromiter(
-            (arrays[i].data[1 + arrays[i].start] for i in forms.tolist()), dtype=np.uint64, count=len(forms)
+            (
+                arr.data[1 + (arr.start if arr.skips is None else arr.index_of(0))]
+                for arr in (arrays[i] for i in forms.tolist())
+            ),
+            dtype=np.uint64,
+            count=len(forms),
         )
         first_docs = np.searchsorted(starts, (first_keys >> np.uint64(ROW_SHIFT)).astype(np.int64), side="right")
         forms = forms[first_docs <= np.partition(first_docs, n - 1)[n - 1]]
@@ -121,6 +154,8 @@ def _partial_merge_first_n(arrays, n, starts):
 
     takes = np.minimum(lengths[forms], n)
     lay = layouts(np.array([arr.data.ctypes.data for arr in chosen], dtype=np.int64))
+    for f in [f for f, arr in enumerate(chosen) if arr.skips is not None]:
+        set_skips(lay, f, chosen[f])
     firsts = np.array([arr.start for arr in chosen], dtype=np.int64)
     sources = np.repeat(forms, takes)
 
@@ -245,16 +280,14 @@ def _write_rows(output_file, hits, division_ids, hitlist_filename=None):
     if batch is None:
         batch = _row_batches.rows = np.empty((_ROW_BATCH, ROW_COLUMNS), dtype=np.uint32)
     lay = hits_layout(hits)
-    done = min(hits.n, hits.start + EARLY_FLUSH_HITS)
-    rows_at(lay, 0, hits.start, done, division_ids, batch, 0)
-    output_file.write(batch[: done - hits.start])
+    done = hits.index_of(EARLY_FLUSH_HITS)
+    output_file.write(batch[: rows_at(lay, 0, hits.start, done, division_ids, batch, 0)])
     output_file.flush()
     if hitlist_filename is not None:
         write_total(hitlist_filename, len(hits))
     while done < hits.n:
         end = min(hits.n, done + len(batch))
-        rows_at(lay, 0, done, end, division_ids, batch, 0)
-        output_file.write(batch[: end - done])
+        output_file.write(batch[: rows_at(lay, 0, done, end, division_ids, batch, 0)])
         done = end
 
 
