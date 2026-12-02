@@ -10,7 +10,7 @@ from functools import lru_cache
 import numba
 import numpy as np
 
-NO_HITS = np.empty((0, 9), dtype=np.uint32)
+from philologic.runtime.hits import POS_MASK, ROW_SHIFT, keys_of, no_hits, subset
 
 
 def property_names(db_path):
@@ -59,8 +59,8 @@ def _value_ids(path, mtime):
 
 
 def hits_with_properties(db_path, key, stored_hits):
-    """The hits of a key with several properties of the word, or None if key has fewer than two. stored_hits(key) is
-    what the index has under a key: an (n, 9) uint32 array of hits, or None."""
+    """The Hits of a key with several properties of the word (see hits.py), or None if key has fewer than two.
+    stored_hits(key) is what the index has under a key: its hits, or None."""
     if key.count(":") < 4:  # word:name:value:name:value at least
         return None
     word, pairs = split_properties(key, property_names(db_path))
@@ -69,12 +69,12 @@ def hits_with_properties(db_path, key, stored_hits):
     values = {}
     for name, value in pairs:
         if values.setdefault(name, value) != value:  # a word has one value of a property
-            return NO_HITS
+            return no_hits()
     keys = []
     for name, value in values.items():
         hits = stored_hits(f"{word}:{name}:{value}")
         if hits is None or len(hits) == 0:
-            return NO_HITS
+            return no_hits()
         keys.append((len(hits), name, hits))
     _, kept, hits = min(keys, key=lambda k: k[0])
     if len(keys) == 1:
@@ -85,17 +85,16 @@ def hits_with_properties(db_path, key, stored_hits):
         if name != kept:
             value_id = value_ids(db_path, name).get(value)
             if value_id is None:
-                return NO_HITS
+                return no_hits()
             columns.append(np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r"))
             targets.append(value_id)
     keep = _nb_have_values(
-        hits,
-        np.load(os.path.join(colloc_dir, "sent_keys_native.npy"), mmap_mode="r"),
+        keys_of(hits),
         np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r"),
         tuple(columns),
         np.array(targets, dtype=np.uint32),
     )
-    return hits[keep]
+    return subset(hits, keep)
 
 
 def property_masks(db_path, properties):
@@ -153,17 +152,13 @@ def _nb_sentence_index(sent_keys, key):
 
 
 @numba.njit(parallel=True, cache=True)
-def _nb_have_values(hits, sent_keys, sent_offsets, columns, targets):
-    """Which hits are of a word whose value in each column is its target: the word is found in the arrays by the
-    sentence of the hit and its position in it (field 7, from 1)"""
-    n = hits.shape[0]
-    n_sents = sent_keys.shape[0]
+def _nb_have_values(keys, sent_offsets, columns, targets):
+    """Which hits (their keys) are of a word whose value in each column is its target: the word is found in the arrays
+    by the sentence of the hit (a row of the sentence table, as the arrays have them) and its position in it (from 1)"""
+    n = keys.shape[0]
     keep = np.zeros(n, dtype=np.bool_)
     for i in numba.prange(n):
-        lo = _nb_sentence_index(sent_keys, hits[i])
-        if lo == n_sents or _nb_compare_keys(sent_keys[lo], hits[i]) != 0:
-            continue
-        word = np.uint64(sent_offsets[lo]) + np.uint64(hits[i, 7]) - np.uint64(1)
+        word = np.uint64(sent_offsets[keys[i] >> ROW_SHIFT]) + (keys[i] & POS_MASK) - np.uint64(1)
         ok = True
         for c in range(len(columns)):
             if columns[c][word] != targets[c]:

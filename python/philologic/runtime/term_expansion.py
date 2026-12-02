@@ -5,7 +5,6 @@ Handles all query-term expansion: normalized word lookups, regex pattern
 scanning, LEMMA/ATTR expansion, NOT-term exclusion, and autocomplete.
 """
 
-import hashlib
 import heapq
 import os
 import shutil
@@ -16,6 +15,7 @@ import lmdb
 import regex as re
 from unidecode import unidecode
 
+from philologic.runtime.hits import INDEX, OVERFLOW_DIR, overflow_count, overflow_name, stored_count
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import quoted_text
 from philologic.runtime.word_properties import property_names, split_properties
@@ -255,7 +255,8 @@ def _normalize_pattern(token: str, lowercase: bool = True) -> tuple[bytes, str]:
 
 
 def _forms_pattern(token: str) -> tuple[bytes, str]:
-    """_regex_scan_args for word_forms.lmdb or words.lmdb, whose keys are lemma and attribute strings as they are."""
+    """_regex_scan_args for word_forms.lmdb or the index (hits.lmdb), whose keys are lemma and attribute strings as
+    they are."""
     return _regex_scan_args(token, lambda s: s)
 
 
@@ -317,7 +318,7 @@ def _lmdb_scan_keys(txn, prefix: bytes, pattern_str: str | None = None,
                     max_results: int = 0, prefix_match: bool = False) -> list[str]:
     """Cursor-scan LMDB from prefix, return matching key strings.
 
-    Used for LEMMA/ATTR/LEMMA_ATTR expansion against words.lmdb.
+    Used for LEMMA/ATTR/LEMMA_ATTR expansion against the index (hits.lmdb).
     Values (binary hit data) are ignored; only key strings are returned.
     If pattern_str is given, keeps the keys it matches: whole, or with prefix_match (for autocomplete), at their start.
     When prefix is empty, scans whole DB bounded by max_results.
@@ -373,7 +374,7 @@ def _expand_positive(
     names=frozenset(),
     flatten_ligatures: bool = False,
 ) -> list[str]:
-    """Expand one positive token to the list of words.lmdb lookup keys: the forms of each of its variants (see
+    """Expand one positive token to the list of index lookup keys: the forms of each of its variants (see
     _variants)."""
     variants = _variants(kind, token, flatten_ligatures)
     if len(variants) == 1:
@@ -399,7 +400,7 @@ def _expand_positive_token(
     forms_env: lmdb.Environment | None = None,
     names=frozenset(),
 ) -> list[str]:
-    """Expand one positive token, as it is, to the list of words.lmdb lookup keys.
+    """Expand one positive token, as it is, to the list of index lookup keys.
 
     For TERM/QUOTE with ascii_conversion, expands via norm_word.lmdb (txn).
     Supports regex patterns (e.g. sens.*) via LMDB cursor scan.
@@ -841,20 +842,19 @@ def _table_suggestions(db_path: str, table: str, prefix: bytes) -> list[str] | N
 
 
 def _by_frequency(keys: list[str], db_path: str, overflow_words, lemmas: bool = False) -> list[str]:
-    """Keys of words.lmdb (word forms, or lemmas), most frequent first, as the frequency files order them: by their
+    """Keys of the index (word forms, or lemmas), most frequent first, as the frequency files order them: by their
     hits, the same number of them by key, from the last for words (PostFilters.write_word_frequency_table_from_runs),
     from the first for lemmas (PostFilters.write_lemma_counts)."""
     counted = []
-    with lmdb_env(os.path.join(db_path, "words.lmdb")) as env:
+    with lmdb_env(os.path.join(db_path, INDEX)) as env:
         with env.begin(buffers=True) as txn:
             for key in keys:
                 key_bytes = key.encode("utf-8")
-                if key in overflow_words:  # their hits are in a file of their own: as many bytes a hit
-                    file_name = f"{hashlib.sha256(key_bytes).hexdigest()}.bin"
-                    size = os.path.getsize(os.path.join(db_path, "overflow_words", file_name))
+                if key in overflow_words:  # their hits are in a file of their own
+                    size = overflow_count(os.path.join(db_path, OVERFLOW_DIR, overflow_name(key)))
                 else:
                     hits = txn.get(key_bytes)
-                    size = len(hits) if hits is not None else 0
+                    size = stored_count(hits) if hits is not None else 0
                 counted.append((size, key_bytes, key))
     if lemmas:
         counted.sort(key=lambda entry: (-entry[0], entry[1]))
@@ -941,7 +941,7 @@ def expand_autocomplete(
         if not token:
             return []
         forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
-        scan_path = forms_lmdb_path if os.path.exists(forms_lmdb_path) else os.path.join(db_path, "words.lmdb")
+        scan_path = forms_lmdb_path if os.path.exists(forms_lmdb_path) else os.path.join(db_path, INDEX)
         with lmdb_env(scan_path) as scan_env:
             with scan_env.begin(buffers=True) as txn:
                 if _is_regex_pattern(token):

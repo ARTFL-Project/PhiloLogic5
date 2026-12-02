@@ -21,7 +21,7 @@ database/
 │   ├── web_config.cfg      # Web application configuration
 │   ├── load_config.py      # Load-time configuration (read-only after load)
 │   ├── frequencies/        # Word frequency data
-│   ├── words.lmdb          # Word index (LMDB)
+│   ├── hits.lmdb           # Word index (LMDB), with overflow_hits/ for the most frequent words
 │   ├── toms.db             # Metadata (SQLite)
 │   └── TEXT/               # Source XML files
 ├── custom_functions/       # User-defined Python functions

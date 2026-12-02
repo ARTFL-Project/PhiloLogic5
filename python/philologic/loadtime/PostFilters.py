@@ -1079,7 +1079,7 @@ def build_word_forms_lmdb(loader_obj):
 
     Combines lemmas, word_attributes, and lemma_word_attributes into a single
     sorted LMDB with empty values. Used by expand_query_not and expand_autocomplete
-    for fast prefix/regex scanning without touching the large words.lmdb.
+    for fast prefix/regex scanning without touching the large word index (hits.lmdb).
     Skipped if none of the flat files exist (plain word-only corpus).
     """
     import lmdb

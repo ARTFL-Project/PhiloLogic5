@@ -1,6 +1,5 @@
 #!/var/lib/philologic5/philologic_env/bin/python3
 
-import hashlib
 import os
 import sys
 import threading
@@ -8,13 +7,35 @@ import time
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
+import numba
 import numpy as np
 import regex as re
 
 from philologic.runtime import HitList
 from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
-from philologic.runtime.lmdb_env import lmdb_env, mapped_file
+from philologic.runtime.hits import (
+    BYTE,
+    INDEX,
+    ROW_COLUMNS,
+    ROW_SHIFT,
+    Hits,
+    doc_from,
+    doc_of,
+    field_at,
+    gather,
+    hits_layout,
+    index_path,
+    key_at,
+    layouts,
+    no_hits,
+    overflow_file,
+    rows,
+    rows_at,
+    stored,
+    tables,
+)
+from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
 from philologic.runtime.word_properties import hits_with_properties
 from philologic.utils.ligatures import ligatures_as_letters
@@ -35,19 +56,14 @@ def _load_word_arrays(db_path, txn, words, overflow_words):
 
 
 def _stored_hits(db_path, txn, word, overflow_words):
-    """The hits the index has under a key, None if none: a zero-copy view of its LMDB value, or of its overflow file"""
+    """The Hits the index has under a key (see hits.py), None if none: zero-copy views of its LMDB value, or of its
+    overflow file"""
     if word not in overflow_words:
         buffer = txn.get(word.encode("utf8"))
         if not buffer:
             return None
-        return np.frombuffer(buffer, dtype=np.uint32).reshape(-1, 9)
-    return np.frombuffer(_overflow_file(db_path, word), dtype=np.uint32).reshape(-1, 9)
-
-
-def _overflow_file(db_path, word):
-    """The bytes of the file of a word the index has on its own, kept mapped with the index (see lmdb_env)"""
-    file_name = f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin"
-    return mapped_file(os.path.join(db_path, "overflow_words", file_name), os.path.join(db_path, "words.lmdb"))
+        return stored(buffer)
+    return stored(overflow_file(db_path, word))
 
 
 def _word_hits(db_path, txn, word, overflow_words):
@@ -61,33 +77,64 @@ def _word_hits(db_path, txn, word, overflow_words):
     return hits if len(hits) > 0 else None
 
 
-def _partial_merge_first_n(arrays, n):
-    """Extract the first n globally-sorted hits from k sorted arrays.
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _first_hits(lay, firsts, takes, starts):
+    """The first takes[f] hits of each value f of layouts lay from hit firsts[f]: each one's (document, byte offset), as
+    doc << 32 | byte, and its reference (f << 40 | its index), value after value"""
+    total = takes.sum()
+    order = np.empty(total, dtype=np.uint64)
+    refs = np.empty(total, dtype=np.uint64)
+    r = 0
+    for f in range(lay.shape[1]):
+        doc = doc_of(starts, key_at(lay, f, firsts[f])) if takes[f] else 0
+        for i in range(firsts[f], firsts[f] + takes[f]):
+            doc = doc_from(starts, key_at(lay, f, i), doc)  # (a value's hits are in order)
+            order[r] = (np.uint64(doc) << np.uint64(32)) | field_at(lay, f, i, BYTE)
+            refs[r] = (np.uint64(f) << np.uint64(40)) | np.uint64(i)
+            r += 1
+    return order, refs
+
+
+def _partial_merge_first_n(arrays, n, starts):
+    """Extract the first n globally-sorted hits from k sorted arrays (Hits, see hits.py; starts, where the sentences
+    of each document start among the rows of the sentence table their keys have, see hits.doc_starts).
 
     Uses numpy sampling: the first n globally-sorted hits from k sorted arrays
     must come from the first n elements of each individual array. Those at the same place come in the order of
-    arrays.
+    arrays. Nor can they be of an array whose first hit is in a document after those of the first hits of n others
+    (each of these has one before its hits): only those of the others are read.
 
-    Returns (first_n_array, remaining_slices) where remaining_slices[i] is the
-    unconsumed tail of arrays[i].
+    Returns (first_n, remaining_slices) where first_n are those hits, as a value of their own, and remaining_slices[i]
+    is the unconsumed tail of arrays[i].
     """
-    non_empty = [(i, arr) for i, arr in enumerate(arrays) if len(arr) > 0]
-    if not non_empty:
-        return np.empty((0, 9), dtype=np.uint32), [arr[0:0] for arr in arrays]
+    lengths = np.fromiter((len(arr) for arr in arrays), dtype=np.int64, count=len(arrays))
+    forms = np.flatnonzero(lengths)
+    if not len(forms):
+        return no_hits(), [arr[0:0] for arr in arrays]
+    if len(forms) > n:
+        first_keys = np.fromiter(
+            (arrays[i].data[1 + arrays[i].start] for i in forms.tolist()), dtype=np.uint64, count=len(forms)
+        )
+        first_docs = np.searchsorted(starts, (first_keys >> np.uint64(ROW_SHIFT)).astype(np.int64), side="right")
+        forms = forms[first_docs <= np.partition(first_docs, n - 1)[n - 1]]
+    chosen = [arrays[i] for i in forms.tolist()]
 
-    takes = [min(n, len(arr)) for _, arr in non_empty]
-    combined = np.concatenate([arr[:take] for (_, arr), take in zip(non_empty, takes)], axis=0)
-    sources = np.repeat(np.array([i for i, _ in non_empty], dtype=np.int64), takes)
+    takes = np.minimum(lengths[forms], n)
+    lay = layouts(np.array([arr.data.ctypes.data for arr in chosen], dtype=np.int64))
+    firsts = np.array([arr.start for arr in chosen], dtype=np.int64)
+    sources = np.repeat(forms, takes)
 
     # By (doc_id, byte_offset): the n smallest, found without sorting them all (of thousands of forms, a lot), sorted
-    key = (combined[:, 0].astype(np.uint64) << np.uint64(32)) | combined[:, 8]
+    key, refs = _first_hits(lay, firsts, takes, starts)
     candidates = np.flatnonzero(key <= np.partition(key, n - 1)[n - 1]) if len(key) > n else np.arange(len(key))
     sort_idx = candidates[np.argsort(key[candidates], kind="stable")][:n]
-    first_n = np.ascontiguousarray(combined[sort_idx])
+    first_n = Hits(gather(lay, refs[sort_idx]), len(sort_idx))
 
     # Count how many elements from each original array were consumed
-    consumed = np.bincount(sources[sort_idx], minlength=len(arrays)).astype(int)
-    remaining = [arrays[i][consumed[i]:] for i in range(len(arrays))]
+    consumed = np.bincount(sources[sort_idx], minlength=len(arrays))
+    remaining = list(arrays)
+    for i in np.flatnonzero(consumed).tolist():
+        remaining[i] = arrays[i][int(consumed[i]) :]
 
     return first_n, remaining
 
@@ -186,19 +233,29 @@ def filter_philo_ids(corpus_philo_ids, philo_ids) -> np.ndarray:
 
 
 EARLY_FLUSH_HITS = 100  # hits a search writes out at once, enough for a first page
-_EARLY_FLUSH_BYTES = EARLY_FLUSH_HITS * 9 * 4
+_ROW_BATCH = (1 << 20) // (4 * ROW_COLUMNS)  # rows _write_rows makes at once: a buffer of 1 MB, kept by each thread
+_row_batches = threading.local()
 
 
-def _write_with_early_flush(output_file, data, hitlist_filename=None):
-    """Write data with an early flush so the HitList reader can see the first page immediately; then, with
-    hitlist_filename, the number of hits data has (see write_total)."""
-    mv = memoryview(data)
-    output_file.write(mv[:_EARLY_FLUSH_BYTES])
+def _write_rows(output_file, hits, division_ids, hitlist_filename=None):
+    """Write the rows of Hits (see hits.rows) with an early flush so the HitList reader can see the first page
+    immediately; then, with hitlist_filename, the number of hits (see write_total). The rows are made a batch at a
+    time, in a buffer the thread keeps for the next search."""
+    batch = getattr(_row_batches, "rows", None)
+    if batch is None:
+        batch = _row_batches.rows = np.empty((_ROW_BATCH, ROW_COLUMNS), dtype=np.uint32)
+    lay = hits_layout(hits)
+    done = min(hits.n, hits.start + EARLY_FLUSH_HITS)
+    rows_at(lay, 0, hits.start, done, division_ids, batch, 0)
+    output_file.write(batch[: done - hits.start])
     output_file.flush()
     if hitlist_filename is not None:
-        write_total(hitlist_filename, len(mv) // (9 * 4))
-    if len(mv) > _EARLY_FLUSH_BYTES:
-        output_file.write(mv[_EARLY_FLUSH_BYTES:])
+        write_total(hitlist_filename, len(hits))
+    while done < hits.n:
+        end = min(hits.n, done + len(batch))
+        rows_at(lay, 0, done, end, division_ids, batch, 0)
+        output_file.write(batch[: end - done])
+        done = end
 
 
 def write_total(hitlist_filename, total):
@@ -218,20 +275,12 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
     doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as without it."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
-    with lmdb_env(f"{db_path}/words.lmdb") as env:
+    with lmdb_env(index_path(db_path)) as env:
         with env.begin(buffers=True) as txn, HitList.hitlist_writer(hitlist_filename) as output_file:
+            small_tables = tables(db_path)
             if len(words) == 1 and corpus is None and doc_order is None:
-                word = words[0]
-                with_properties = hits_with_properties(
-                    db_path, word, lambda key: _stored_hits(db_path, txn, key, overflow_words)
-                )
-                if with_properties is not None:
-                    data = with_properties.tobytes()
-                elif word not in overflow_words:
-                    data = txn.get(word.encode("utf8")) or b""
-                else:
-                    data = _overflow_file(db_path, word)
-                _write_with_early_flush(output_file, data, hitlist_filename)
+                hits = _word_hits(db_path, txn, words[0], overflow_words)
+                _write_rows(output_file, no_hits() if hits is None else hits, small_tables[1], hitlist_filename)
                 return
             arrays = _load_word_arrays(db_path, txn, words, overflow_words)
             if not arrays:
@@ -245,10 +294,10 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
                 total = sum(len(hits) for hits in arrays)
                 if len(words) > 1:
                     # the first hits at once (those of the forms in their order first at the same byte offset)
-                    head, rest = _partial_merge_first_n(arrays, EARLY_FLUSH_HITS)
+                    head, rest = _partial_merge_first_n(arrays, EARLY_FLUSH_HITS, small_tables[0])
                     arrays = [hits for hits in rest if len(hits) > 0]
                 if doc_order is None:
-                    output_file.write(head.tobytes())
+                    output_file.write(rows(head, small_tables[1]))
                     output_file.flush()
                     head = None
                 write_total(hitlist_filename, total)
@@ -256,13 +305,14 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
             if head is not None and not arrays:  # (all its hits among the first)
                 arrays, head = [head], None
             if arrays:
-                search_forms(output_file, merge_order(arrays), corpus, doc_order, head)
+                head_rows = None if head is None else rows(head, small_tables[1])
+                search_forms(output_file, merge_order(arrays), corpus, small_tables, doc_order, head_rows)
 
 
 def get_word_array(txn, word, overflow_words, db_path):
-    """Returns numpy array either from LMDB buffer or memmap, or of the hits of a word with several properties"""
+    """The Hits of a key (see hits.py), from the index, or those of a word with several properties"""
     hits = _word_hits(db_path, txn, word, overflow_words)
-    return np.array([], dtype="u4").reshape(-1, 9) if hits is None else hits
+    return no_hits() if hits is None else hits
 
 
 def get_word_groups(terms_file):
@@ -654,7 +704,7 @@ class IndexedWords:
             self.ascii_conversion = config.db_locals["ascii_conversion"] is True
             self.lowercase = config.db_locals["lowercase_index"] is not False
             self.flatten_ligatures = config.db_locals["flatten_ligatures"] is True
-            index = "frequencies/normalized_word_frequencies.lmdb" if self.ascii_conversion else "words.lmdb"
+            index = "frequencies/normalized_word_frequencies.lmdb" if self.ascii_conversion else INDEX
             self.path = os.path.join(db_path, "data", index)
         self.env = self.txn = None
         self.context = None

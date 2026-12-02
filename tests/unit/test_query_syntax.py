@@ -418,7 +418,7 @@ class TestWordsTheIndexHasWhole:
     rules = [(" OR ", " | "), ("'", " "), (",", ""), ("-", " ")]
 
     def config(self, tmp_path, ascii_conversion, flatten_ligatures=False):
-        index = "frequencies/normalized_word_frequencies.lmdb" if ascii_conversion else "words.lmdb"
+        index = "frequencies/normalized_word_frequencies.lmdb" if ascii_conversion else "hits.lmdb"
         (tmp_path / "data" / "frequencies").mkdir(parents=True)
         env = lmdb.open(str(tmp_path / "data" / index), map_size=1 << 20)
         with env.begin(write=True) as txn:

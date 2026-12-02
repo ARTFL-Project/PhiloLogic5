@@ -423,10 +423,14 @@ def autocomplete_db(tmp_path, monkeypatch):
     write_lmdb(
         frequencies / "normalized_word_frequencies.lmdb", [(n, "\x00".join(f).encode()) for n, f in norm.items()]
     )
-    hits = [(f, b"\x00" * 36 * h) for _, f, h in words if f != "la"] + [(k, b"\x00" * 36 * h) for k, h in lemmas]
-    write_lmdb(data / "words.lmdb", hits)
-    (data / "overflow_words").mkdir()
-    (data / "overflow_words" / f"{hashlib.sha256(b'la').hexdigest()}.bin").write_bytes(b"\x00" * 36 * 40)
+
+    def value(n):  # (the index's: its number of hits first, see runtime/hits.py)
+        return n.to_bytes(8, "little") + b"\x00" * 16 * n
+
+    hits = [(f, value(h)) for _, f, h in words if f != "la"] + [(k, value(h)) for k, h in lemmas]
+    write_lmdb(data / "hits.lmdb", hits)
+    (data / "overflow_hits").mkdir()
+    (data / "overflow_hits" / f"{hashlib.sha256(b'la').hexdigest()}.bin").write_bytes(value(40))
     forms = [lemma for lemma, _ in lemmas] + ["lemma:libre:pos:ADJ", "lemma:lier:pos:VERB"]
     write_lmdb(frequencies / "word_forms.lmdb", [(key, b"") for key in forms])
 
