@@ -2,12 +2,15 @@
 with them is what they find with the hits of the words with those properties, as the index has them; and the words'
 byte offsets and pages they are made with (utils/compact_index.write_token_tables)."""
 
+import hashlib
 import io
 import os
+import struct
 import sys
 from pathlib import Path
 
 import lmdb
+import numba
 import numpy as np
 import pytest
 
@@ -19,12 +22,15 @@ from philologic.runtime.attribute_terms import (  # noqa: E402
     PAGE_IDS,
     PAGE_STARTS,
     TOKEN_BYTES,
+    Term,
+    TermMatcher,
     TermScan,
     attribute_term,
     hit_rows,
     intersect,
+    no_term_hit,
 )
-from philologic.runtime.hits import compact, division_tables, doc_starts, hits_of, rows, value_bytes  # noqa: E402
+from philologic.runtime.hits import Hits, compact, division_tables, doc_starts, hits_of, rows, value_bytes  # noqa: E402
 from philologic.runtime.multi_word_search import (  # noqa: E402
     AttributeForms,
     _Forms,
@@ -36,12 +42,20 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
     _search_docs,
     _two_groups_docs,
 )
+from philologic.runtime.reports.collocation import _nb_fused_count_filtered, _nb_gather_grouped  # noqa: E402
 from philologic.runtime.term_expansion import _expand_exclude_token, _expand_positive_token  # noqa: E402
 from philologic.runtime.word_properties import hits_with_properties, keys_with_properties  # noqa: E402
 from philologic.utils.compact_index import ConversionError, write_token_tables  # noqa: E402
 
 POS = ["N", "V", "A"]
 TAG = ["NN", "NNS", "VB", "JJ"]
+# What a term's group may exclude (NOT): a form, a lemma (that of forms w2k and w2k+1), forms with properties, a term
+EXCLUDED = ["w1", "lemma:l1", "w2:pos:N", "lemma:l0:tag:JJ", "tag:NN", "w9"]
+
+
+def vocabulary_hash(word):
+    """A word's hash in the vocabularies of the collocation arrays (vocab_hashes.npy)"""
+    return struct.unpack("<Q", hashlib.md5(word.encode("utf-8")).digest()[:8])[0]
 
 
 class Text:
@@ -86,6 +100,11 @@ class Text:
             "attr_tag_ids": self.tag.astype(np.uint32),
             "attr_tag_vocab": np.array(TAG, dtype=object),
             "vocab_offsets": np.concatenate([[0], np.cumsum([len(n) for n in names])]).astype(np.int64),
+            "vocab_hashes": np.array([vocabulary_hash(n) for n in names], dtype=np.uint64),
+            "attr_lemma_ids": (self.forms // 2).astype(np.uint32),
+            "attr_lemma_vocab_hashes": np.array(
+                [vocabulary_hash(f"lemma:l{k}") for k in range(n_forms // 2 + 1)], dtype=np.uint64
+            ),
         }
         for name, array in arrays.items():
             np.save(os.path.join(colloc, f"{name}.npy"), array)
@@ -107,10 +126,22 @@ class Text:
         assert in_order and bad < 0
         return hits_of(keys, fields)
 
-    def of(self, pairs):
-        """The words a term's (name, value) pairs are of (a boolean array over them)"""
+    def of(self, term):
+        """The words of a term (Term, or its (name, value) pairs), but those it excludes (a boolean array over them)"""
+        term = term if isinstance(term, Term) else Term(term)
         which = np.ones(len(self.rows), bool)
-        for name, value in pairs:
+        for key in term.excluded:
+            parts = key.split(":")
+            if parts[0] in ("pos", "tag"):
+                which &= ~self.of(list(zip(parts[0::2], parts[1::2])))
+                continue
+            lemma = parts[0] == "lemma"
+            word = int(parts[1 if lemma else 0][1:])
+            rest = parts[2 if lemma else 1 :]
+            which &= ~(
+                ((self.forms // 2 if lemma else self.forms) == word) & self.of(list(zip(rest[0::2], rest[1::2])))
+            )
+        for name, value in term.pairs:
             ids = self.pos if name == "pos" else self.tag
             vocab = POS if name == "pos" else TAG
             if value == "[AN]":
@@ -122,7 +153,7 @@ class Text:
     def as_index_has_them(self, item):
         """The Hits of the forms of a group's item (a term: the words of each form with its properties, as the index
         has them under word:name:value; a form's otherwise)"""
-        if not isinstance(item, list):
+        if isinstance(item, Hits):
             return [item]
         which = self.of(item)
         return [
@@ -142,6 +173,13 @@ def random_term(rng):
     if choice < 0.85:
         return [("pos", "[AN]")]
     return [("tag", TAG[int(rng.integers(0, len(TAG)))])]
+
+
+def random_excluded(rng, pairs):
+    """A term of pairs, with what its group excludes, some of the time"""
+    if rng.random() < 0.5:
+        return pairs
+    return Term(pairs, frozenset(e for e in EXCLUDED if rng.random() < 0.4))
 
 
 @pytest.mark.unit
@@ -215,13 +253,13 @@ def test_searches_with_terms_of_properties(n_groups, tmp_path, monkeypatch):
         for g in range(n_groups):
             choice = rng.random()
             if choice < 0.5 or (g == 0 and n_groups == 1):
-                group = [random_term(rng)]
+                group = [random_excluded(rng, random_term(rng))]
             elif choice < 0.8:
                 group = [text.hits(text.forms == int(rng.integers(0, 3)))]
             else:
-                group = [random_term(rng), text.hits(text.forms == int(rng.integers(0, 3)))]
-            groups.append([item for item in group if isinstance(item, list) or len(item)])
-        if not any(isinstance(item, list) for group in groups for item in group):
+                group = [random_excluded(rng, random_term(rng)), text.hits(text.forms == int(rng.integers(0, 3)))]
+            groups.append([item for item in group if not isinstance(item, Hits) or len(item)])
+        if all(isinstance(item, Hits) for group in groups for item in group):
             groups[0] = [random_term(rng)]
         stored = [[hits for item in group for hits in text.as_index_has_them(item)] for group in groups]
         if not all(stored):
@@ -279,6 +317,79 @@ def test_searches_with_terms_of_properties(n_groups, tmp_path, monkeypatch):
             _search_docs(out, _one_group_docs, _Forms(stored, text.small), None, 9)
             assert np.concatenate(made).tobytes() == out.getvalue()
     assert compared > 100
+
+
+@numba.njit
+def _no_term_hits(n, terms):
+    out = np.empty(n, dtype=np.bool_)
+    for word in range(n):
+        out[word] = no_term_hit(word, terms)
+    return out
+
+
+@pytest.mark.unit
+def test_terms_with_words_excluded(tmp_path):
+    """A term's hits are its words but those its group excludes (forms, lemmas, forms with properties, terms), as a
+    scan makes them, counts them, and tells a word apart (in Python, and compiled: see no_term_hit)"""
+    rng = np.random.default_rng(7)
+    checked = 0
+    for trial in range(40):
+        text = Text(rng, tmp_path / f"db{trial}")
+        if not len(text.rows):
+            continue
+        write_token_tables(text.path, set())
+        terms = [Term(random_term(rng), frozenset(e for e in EXCLUDED if rng.random() < 0.4)) for _ in range(2)]
+        expected = [text.of(term) for term in terms]
+        scan = TermScan(text.path, terms[:1], 1, 4)
+        assert scan.count() == expected[0].sum()
+        made = []
+        while (parts := scan.next()) is not None:
+            made.append(scan.rows(*parts[0]))
+        assert np.concatenate(made).tobytes() == text.rows[expected[0]].tobytes()
+        matcher = TermMatcher(text.path, terms, {"pos", "tag"})
+        assert [matcher.matches(w) for w in range(len(text.rows))] == (expected[0] | expected[1]).tolist()
+        assert np.array_equal(_no_term_hits(len(text.rows), matcher.address), ~(expected[0] | expected[1]))
+        assert _no_term_hits(len(text.rows), None).all()
+        checked += int(expected[0].sum())
+    assert checked > 100
+
+
+@pytest.mark.unit
+def test_collocates_but_the_hits_of_the_query_terms(tmp_path):
+    """The collocation counts leave out the hits of the query's terms (as the address of their table), whatever else
+    is filtered; none without any (None)"""
+    rng = np.random.default_rng(11)
+    for trial in range(20):
+        text = Text(rng, tmp_path / f"db{trial}")
+        if not len(text.rows):
+            continue
+        term = Term(random_term(rng), frozenset(e for e in EXCLUDED if rng.random() < 0.4))
+        matcher = TermMatcher(text.path, [term], {"pos", "tag"})
+        n_sentences = len(text.offsets) - 1
+        sent_indices = np.arange(n_sentences, dtype=np.int64)
+        q_pos = np.ones(n_sentences, dtype=np.uint32)  # (each sentence's first word the hit, not counted)
+        token_ids = text.forms.astype(np.uint32)
+        vocab_size = int(text.forms.max()) + 1
+        is_filtered = np.zeros(vocab_size, dtype=np.bool_)
+        first_words = text.offsets[:-1].astype(np.int64)
+        not_hit = np.ones(len(text.rows), bool)
+        not_hit[first_words[first_words < len(text.rows)]] = False
+        for terms, kept in ((None, not_hit), (matcher.address, not_hit & ~text.of(term))):
+            counts = _nb_fused_count_filtered(
+                sent_indices, q_pos, q_pos, text.offsets, token_ids, is_filtered, vocab_size, np.int32(-1), None,
+                None, None, None, terms
+            ).sum(axis=0)
+            assert counts.tolist() == np.bincount(text.forms[kept], minlength=vocab_size).tolist()
+            lengths = np.diff(text.offsets).astype(np.int64)
+            word_offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
+            out_tokens = np.empty(len(text.rows), dtype=np.uint32)
+            out_gids = np.empty(len(text.rows), dtype=np.int32)
+            out_valid = np.empty(len(text.rows), dtype=np.bool_)
+            _nb_gather_grouped(
+                sent_indices, q_pos, q_pos, np.zeros(n_sentences, dtype=np.int32), text.offsets, token_ids,
+                is_filtered, None, None, None, None, terms, np.int32(-1), word_offsets, out_tokens, out_gids, out_valid
+            )
+            assert out_valid.tolist() == kept.tolist()
 
 
 @pytest.mark.unit

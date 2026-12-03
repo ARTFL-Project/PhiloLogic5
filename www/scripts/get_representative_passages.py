@@ -25,7 +25,8 @@ from philologic.runtime.citations import citation_links, citations
 from philologic.runtime.DB import DB, LEVEL_MAP, hit_to_string
 from philologic.runtime.get_text import _get_mmap, adjust_bytes
 from philologic.runtime.ObjectFormatter import format_concordance_distinctive
-from philologic.runtime.Query import get_word_groups, resolve_method
+from philologic.runtime.attribute_terms import TermMatcher
+from philologic.runtime.Query import get_word_groups, query_terms, resolve_method
 from philologic.runtime.reports.collocation import collocate_filters, collocate_keys
 from philologic.runtime.word_properties import property_names, split_properties
 
@@ -95,6 +96,9 @@ def get_representative_passages(request, config):
     # tell main from sig at each hit position even when a main word is also in the
     # signature (e.g. main_q="lemma:citoyen" with "citoyen" present as a sig token).
     main_tids = _resolve_main_tids(config.db_path, hits.filename)
+    # and its terms of word properties alone (pos:ADJ), whose hits are words of it wherever they are
+    main_terms = query_terms(db, main_q)
+    term_matcher = TermMatcher(db.path, main_terms, property_names(db.path)) if main_terms else None
 
     # Bulk-read the multi-word hitlist as a uint32 matrix: for n words (the main
     # query's, then the signature's), length = 9 + 2*(n-1):
@@ -119,8 +123,11 @@ def get_representative_passages(request, config):
     per_word_ids = word_ids[count_lemmas]
 
     def is_main(word):
-        """Whether the word at an index of the collocation arrays is a word of the main query, by its form or its lemma"""
-        return any(int(word_ids[lemmas][word]) in tids for lemmas, tids in main_tids.items())
+        """Whether the word at an index of the collocation arrays is a word of the main query, by its form or its lemma,
+        or as a hit of one of its terms of word properties alone"""
+        if any(int(word_ids[lemmas][word]) in tids for lemmas, tids in main_tids.items()):
+            return True
+        return term_matcher is not None and term_matcher.matches(word)
 
     sent_idx, matched = _np_searchsorted_keys(sent_keys_s24, rows[:, :6])
     if not matched.any():

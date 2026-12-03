@@ -531,7 +531,8 @@ class TestAutocompleteOrder:
 @pytest.mark.unit
 def test_regex_of_words_with_a_property(tmp_path):
     """A regex of words with a property (.*:pos:NOUN) finds the word "lemma" (lemma:pos:NOUN), not the lemmas' keys
-    (lemma:love:pos:NOUN)"""
+    (lemma:love:pos:NOUN); a word its group excludes leaves out its forms with properties; the forms each group
+    excludes are returned, and excluded_forms finds them as well"""
     import io
 
     import lmdb
@@ -555,7 +556,14 @@ def test_regex_of_words_with_a_property(tmp_path):
                 txn.put(key.encode(), value)
         env.close()
     frequency_file = str(data / "frequencies" / "normalized_word_frequencies")
-    split = split_terms(group_terms(parse_query(".*:pos:NOUN")))
-    out = io.StringIO()
-    term_expansion.expand_query_not(split, frequency_file, out, True, True)
-    assert out.getvalue() == "hate:pos:NOUN\nlemma:pos:NOUN\nlove:pos:NOUN\n"
+    for query, terms, excluded in (
+        (".*:pos:NOUN", "hate:pos:NOUN\nlemma:pos:NOUN\nlove:pos:NOUN\n", [set()]),
+        (".*:pos:NOUN NOT love", "hate:pos:NOUN\nlemma:pos:NOUN\n", [{"love"}]),
+        (".*:pos:NOUN NOT love:pos:NOUN", "hate:pos:NOUN\nlemma:pos:NOUN\n", [{"love:pos:NOUN"}]),
+        ("love .*:pos:NOUN NOT hate", "love\n\nlemma:pos:NOUN\nlove:pos:NOUN\n", [set(), {"hate"}]),
+    ):
+        split = split_terms(group_terms(parse_query(query)))
+        out = io.StringIO()
+        assert term_expansion.expand_query_not(split, frequency_file, out, True, True) == excluded, query
+        assert out.getvalue() == terms, query
+        assert term_expansion.excluded_forms(split, frequency_file, True, True) == excluded, query

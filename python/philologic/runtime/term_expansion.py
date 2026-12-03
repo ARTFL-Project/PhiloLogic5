@@ -540,20 +540,53 @@ def cut_terms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatu
     return cut
 
 
+def _group_parts(group):
+    """The tokens of a query group before its NOT, and those after it, which it excludes"""
+    for i, (kind, _) in enumerate(group):
+        if kind == "NOT":
+            return list(group[:i]), list(group[i + 1 :])
+    return list(group), []
+
+
+def _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures):
+    """The set of forms the NOT tokens exclude_specs of a group exclude (see _expand_exclude)"""
+    excl: set[str] = set()
+    for kind, token in exclude_specs:
+        excl |= _expand_exclude(kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+    return excl
+
+
+def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatures=False):
+    """The forms each query group of split excludes, as expand_query_not returns them, without expanding the rest"""
+    db_path = os.path.normpath(os.path.join(os.path.dirname(freq_file), ".."))
+    forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
+    forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
+    names = property_names(db_path)
+    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn:
+        return [
+            _excluded(_group_parts(group)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+            for group in split
+        ]
+
+
 def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True, flatten_ligatures=False):
     """Expand search terms using LMDB index (replaces subprocess/rg pipeline).
 
     For each query group, expands positive tokens to all matching original word
     forms (including regex patterns like sens.*), subtracts any NOT-excluded
-    forms, and writes the result to dest_fh.
+    forms (and the forms with properties of an excluded word: aimer:pos:VERB with aimer), and writes the result to
+    dest_fh.
     Groups are separated by blank lines (consumed by get_word_groups()).
     flatten_ligatures is that of the database's db.locals: tokens are then looked up with their ligatures as letters.
+    Returns the set of forms each group excludes, for its terms of word properties alone (see attribute_terms), whose
+    words they leave out when searched.
     """
     db_path = os.path.normpath(os.path.join(os.path.dirname(freq_file), ".."))
     forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
     forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
     names = property_names(db_path)
     first = True
+    exclusions = []
 
     with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn:
         for group in split:
@@ -566,13 +599,7 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
             first = False
 
             # Separate positive tokens from NOT-excluded tokens
-            exclude_specs: list[tuple[str, str]] = []
-            pos_group = list(group)
-            for i, (kind, _) in enumerate(group):
-                if kind == "NOT":
-                    exclude_specs = list(group[i + 1:])
-                    pos_group = list(group[:i])
-                    break
+            pos_group, exclude_specs = _group_parts(group)
 
             # Union of all positive-term expansions (order-preserving, deduped)
             seen: set[str] = set()
@@ -586,19 +613,16 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
                         pos_forms.append(form)
 
             # Set of forms to exclude
-            excl: set[str] = set()
-            for kind, token in exclude_specs:
-                excl |= _expand_exclude(
-                    kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures
-                )
-
+            excl = _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+            exclusions.append(excl)
             # Write filtered forms, one per line
             for form in pos_forms:
-                if form not in excl:
+                if form not in excl and (not excl or split_properties(form, names)[0] not in excl):
                     try:
                         dest_fh.write(form + "\n")
                     except TypeError:
                         dest_fh.write((form + "\n").encode("utf-8"))
+    return exclusions
 
 
 # ── Metadata inverted word index ──────────────────────────────────────────────

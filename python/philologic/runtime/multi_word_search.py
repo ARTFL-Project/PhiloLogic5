@@ -11,6 +11,7 @@ import io
 import mmap
 import os
 import tempfile
+import threading
 import time
 
 import numba
@@ -19,7 +20,17 @@ from numba import types
 from numba.core import cgutils
 from numba.extending import intrinsic
 
-from philologic.runtime.attribute_terms import TermScan, _rows, _scan, attribute_term, hit_rows, intersect
+from philologic.runtime.attribute_terms import (
+    Term,
+    TermScan,
+    _count,
+    _rows,
+    _scan,
+    attribute_term,
+    hit_rows,
+    intersect,
+    term_table,
+)
 from philologic.runtime.hits import (
     BYTE,
     PAGE,
@@ -64,6 +75,7 @@ from philologic.runtime.Query import (
     get_word_groups,
     merge_order,
     search_word,
+    write_total,
 )
 from philologic.runtime.word_properties import property_names
 
@@ -239,22 +251,22 @@ class AttributeForms(_Forms):
         return len(self.starts) - 2
 
 
-def _group_items(db_path, txn, word_groups, overflow_words, corpus):
-    """The hits of each word of each group of the .terms file (see Query._words_hits, those with some), and the (name,
-    value) pairs of each term of word properties alone (see attribute_terms), in their order (with a corpus, the
-    words in merge order, as searches have them then, and the terms after them); None if the groups have no such
-    term"""
+def _group_items(db_path, txn, word_groups, overflow_words, corpus, exclusions):
+    """The hits of each word of each group of the .terms file (see Query._words_hits, those with some), and each term
+    of word properties alone (attribute_terms.Term: with the forms its group excludes, exclusions, see
+    term_expansion.expand_query_not), in their order (with a corpus, the words in merge order, as searches have them
+    then, and the terms after them); None if the groups have no such term"""
     names = property_names(db_path)
     terms = [[attribute_term(word, names) for word in words] for words in word_groups]
     if not any(pairs for group in terms for pairs in group):
         return None
     group_items = []
-    for words, group in zip(word_groups, terms):
+    for words, group, excluded in zip(word_groups, terms, exclusions):
         words_hits = iter(_words_hits(db_path, txn, [w for w, pairs in zip(words, group) if not pairs], overflow_words))
         items = []
         for pairs in group:
             if pairs:
-                items.append(pairs)
+                items.append(Term(pairs, frozenset(excluded)))
             elif (hits := next(words_hits)) is not None:
                 items.append(hits)
         if corpus is not None:
@@ -2205,31 +2217,37 @@ def search_forms(output_file, arrays, corpus, tables, doc_order=None, head=None)
     )
 
 
-def search_terms(db_path, hitlist_filename, words, overflow_words, corpus=None, doc_order=None):
+def search_terms(db_path, hitlist_filename, words, overflow_words, corpus=None, doc_order=None, excluded=()):
     """Query.search_word for the words of the .terms file (words) if some are terms of word properties alone (see
-    attribute_terms): one term's hits as they are made, without a corpus or doc_order; else as those of the forms of a
-    word (see search_forms). False if none is such a term."""
+    attribute_terms), without the words of the forms excluded (see _group_items): one term's hits as they are made,
+    their number counted meanwhile (see Query.write_total), without a corpus or doc_order; else as those of the forms
+    of a word (see search_forms). False if none is such a term."""
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
-        group_items = _group_items(db_path, txn, [words], overflow_words, corpus)
+        group_items = _group_items(db_path, txn, [words], overflow_words, corpus, [excluded])
         if group_items is None:
             return False
         items = group_items[0]
         with hitlist_writer(hitlist_filename) as output_file:
             if len(items) == 1 and corpus is None and doc_order is None:
                 scan = TermScan(db_path, items, EARLY_FLUSH_HITS, len(_batch(ROW_COLUMNS)))
-                while (parts := scan.next()) is not None:
-                    output_file.write(scan.rows(*parts[0]))
-                    output_file.flush()
+                counter = threading.Thread(target=lambda: write_total(hitlist_filename, scan.count()), daemon=True)
+                counter.start()
+                try:
+                    while (parts := scan.next()) is not None:
+                        output_file.write(scan.rows(*parts[0]))
+                        output_file.flush()
+                finally:
+                    counter.join()
             else:
                 forms = AttributeForms(db_path, group_items, tables(db_path), corpus=corpus)
                 _search_docs(output_file, _one_group_docs, forms, corpus, ROW_COLUMNS, doc_order=doc_order)
     return True
 
 
-def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=False):
+def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=None):
     """Phrase searches: a word of each group of the query one after the other, in order, in a sentence. The documents
-    in doc_order if any (see _search_docs_in_order). With attributes, the groups may have terms of word properties
-    alone (see attribute_terms)."""
+    in doc_order if any (see _search_docs_in_order). With attributes, the forms each group excludes (see
+    Query._run_search), the groups may have terms of word properties alone (see attribute_terms)."""
     word_groups = get_word_groups(f"{hitlist_filename}.terms")
     if len(word_groups) <= 1:
         search_word(
@@ -2237,7 +2255,9 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_or
         )
         return
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
-        group_items = _group_items(db_path, txn, word_groups, overflow_words, corpus) if attributes else None
+        group_items = (
+            _group_items(db_path, txn, word_groups, overflow_words, corpus, attributes) if attributes else None
+        )
         if group_items is not None:
             if not all(group_items):
                 return
@@ -2256,14 +2276,14 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_or
 
 def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, corpus=None, level=None,
                          max_distance=0, exact_distance=False, phrases=None, doc_order=None, limit=None,
-                         attributes=False):
+                         attributes=None):
     """Search for a word of each group of the query in a text object (level: the sentence, or the paragraph), in query
     order with cooc_order, and with max_distance, whose span, from the first word to the last, is at most max_distance
     words (with exact_distance, exactly). n groups side by side span n - 1. phrases are the number of word groups of
     each term of the query (see Query.phrase_lengths), if any is a phrase: a phrase is one term, one word of the
     span. The documents in doc_order if any (see _search_docs_in_order). The hits take limit bytes at most, if not
-    None: past it, the search stops, raising TooManyResults (see HitlistWriter). With attributes, the groups may have
-    terms of word properties alone (see attribute_terms)."""
+    None: past it, the search stops, raising TooManyResults (see HitlistWriter). With attributes, the forms each group
+    excludes (see Query._run_search), the groups may have terms of word properties alone (see attribute_terms)."""
     word_groups = get_word_groups(f"{hitlist_filename}.terms")
     cooc_slice = 6 if level in (None, "sent") else 5
     n_groups = len(word_groups)
@@ -2281,7 +2301,7 @@ def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, 
 
     # Keep transaction open for the entire processing to use zero-copy views
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
-        group_items = _group_items(db_path, txn, word_groups, overflow_words, None) if attributes else None
+        group_items = _group_items(db_path, txn, word_groups, overflow_words, None, attributes) if attributes else None
         if group_items is None:
             group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
         with hitlist_writer(hitlist_filename, limit, 4 * out_cols) as output_file:
@@ -2357,12 +2377,19 @@ def warm_up():
     for array in (sentences, offsets, pages, token_bytes, page_ids, column):
         array.setflags(write=False)
     ranges = intersect(np.array([[0, 1]], dtype=np.int64), np.array([[0, 1]], dtype=np.int64))
-    for columns in ((column,), (column, column)):
+    masks = np.ones(1, dtype=np.bool_)
+    table = term_table(
+        np.array([column.ctypes.data], dtype=np.int64), masks, np.zeros((2, 1), dtype=np.int64),
+        np.zeros((0, 1), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    )
+    terms = np.int64(table.ctypes.data)
+    for one in (True, False):
         term_keys, term_fields, *_ = _scan(
-            ranges, 0, 0, 1, starts, division_ids, sentences, offsets, token_bytes, pages, page_ids, columns,
-            np.ones(1, dtype=np.bool_), np.zeros((2, len(columns)), dtype=np.int64)
+            ranges, 0, 0, 1, starts, division_ids, sentences, offsets, token_bytes, pages, page_ids, terms, one,
+            column, masks
         )
-        _rows(term_keys, term_fields, division_ids)
+        _count(np.int64(0), np.int64(4), terms, one, column, masks)
+    _rows(term_keys, term_fields, division_ids)
     forms = _Forms([[first], [second]], small_tables)
     _group_heap(forms.lay, forms.cursors, forms.group_start, forms.heaps, forms.state, forms.starts, 0)
     for hits_list in ([index_hits(values.get, "a")], [first, second]):  # (one word's keys read-only, as the index's)

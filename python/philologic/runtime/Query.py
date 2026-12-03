@@ -12,7 +12,7 @@ import numpy as np
 import regex as re
 
 from philologic.runtime import HitList
-from philologic.runtime.attribute_terms import attribute_term
+from philologic.runtime.attribute_terms import Term, attribute_term
 from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
 from philologic.runtime.hits import (
@@ -311,19 +311,20 @@ def write_total(hitlist_filename, total):
     os.replace(tmp, f"{hitlist_filename}.total")
 
 
-def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=False):
+def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=None):
     """Search for a single word: the words of the .terms file, the forms of the term (as the index has them, each in
     index order). The hits of one form are written as the index has them; those of several, or only those in the
     metadata corpus, document after document, by byte offset in each (see merge_order for those at the same one).
     Without a corpus, all the hits of its forms: their number is known at once (see write_total). The documents in
     doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as without it. With attributes,
-    the words may be terms of word properties alone (see multi_word_search.search_terms)."""
+    the forms each group excludes (see _run_search), the words may be terms of word properties alone (see
+    multi_word_search.search_terms)."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
     if attributes:
         from philologic.runtime.multi_word_search import search_terms  # (it imports this module)
 
-        if search_terms(db_path, hitlist_filename, words, overflow_words, corpus, doc_order):
+        if search_terms(db_path, hitlist_filename, words, overflow_words, corpus, doc_order, attributes[0]):
             return
     with lmdb_env(index_path(db_path)) as env:
         with env.begin(buffers=True) as txn, HitList.hitlist_writer(hitlist_filename) as output_file:
@@ -397,11 +398,39 @@ def has_attribute_terms(split, names):
     )
 
 
+def query_terms(db, qs):
+    """The terms of word properties alone of query qs (attribute_terms.Term, with the forms each one's group excludes:
+    see term_expansion.excluded_forms), in their order: what the reports tell the words of the query by"""
+    split = split_terms(group_terms(parse_query(qs, query_patterns=db.locals.query_patterns)))
+    names = property_names(db.path)
+    if not has_attribute_terms(split, names):
+        return []
+    from philologic.runtime.term_expansion import excluded_forms  # (lazy, as in write_terms_file)
+
+    exclusions = excluded_forms(
+        split,
+        db.path + "/frequencies/normalized_word_frequencies",
+        db.locals.ascii_conversion,
+        db.locals["lowercase_index"],
+        db.locals["flatten_ligatures"],
+    )
+    terms = []
+    for group, excluded in zip(split, exclusions):
+        for kind, token in group:
+            if kind == "NOT":
+                break
+            pairs = attribute_term(quoted_text(token) if kind == "QUOTE" else token, names)
+            if kind in ("ATTR", "QUOTE") and pairs:
+                terms.append(Term(pairs, frozenset(excluded)))
+    return terms
+
+
 def write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures=False):
     """Write the expanded search terms of a query to filename.terms.
 
     Readers (e.g. collocation) wait for .terms to exist, so it has to appear complete: write it under a
-    temporary name and rename it, even if expansion fails, so that no reader waits forever.
+    temporary name and rename it, even if expansion fails, so that no reader waits forever. Returns the forms each
+    group excludes (see term_expansion.expand_query_not).
     """
     # Lazy import to avoid circular dependency
     from philologic.runtime.term_expansion import expand_query_not
@@ -409,7 +438,9 @@ def write_terms_file(filename, split, frequency_file, ascii_conversion, lowercas
     terms_tmp = f"{filename}.terms.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(terms_tmp, "w", encoding="utf8") as terms_file:
-            expand_query_not(split, frequency_file, terms_file, ascii_conversion, lowercase_index, flatten_ligatures)
+            return expand_query_not(
+                split, frequency_file, terms_file, ascii_conversion, lowercase_index, flatten_ligatures
+            )
     finally:
         os.replace(terms_tmp, f"{filename}.terms")
 
@@ -452,8 +483,11 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
     from philologic.runtime.multi_word_search import search_cooccurrences, search_phrase
 
     try:
-        write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures)
-        attributes = has_attribute_terms(split, property_names(db_path))
+        exclusions = write_terms_file(
+            filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures
+        )
+        # (with terms of word properties alone, the forms each group excludes, which their words can't be)
+        attributes = exclusions if has_attribute_terms(split, property_names(db_path)) else None
         doc_order = HitList.docs_in_sort_order(db_path, doc_sort, ascii_conversion) if doc_sort else None
 
         if phrases is not None and len(phrases) == 1 and method not in ("single_term", "phrase_ordered"):

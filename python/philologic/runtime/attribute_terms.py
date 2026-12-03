@@ -8,8 +8,11 @@ of each word. They are made a part of the documents at a time (see TermScan), in
 hits in, as the hits of a word of the index (see multi_word_search.AttributeForms).
 """
 
+import hashlib
 import os
 import re
+import struct
+from typing import NamedTuple
 
 import numba
 import numpy as np
@@ -30,14 +33,22 @@ from philologic.runtime.hits import (
     _mapped_npy,
     hits_of,
     keys_of,
+    load_u8,
+    load_u32,
+    load_u64,
     tables,
 )
-from philologic.runtime.word_properties import value_ids
+from philologic.runtime.word_properties import property_names, split_properties, value_ids
 
 TOKEN_BYTES = os.path.join("collocations", "token_bytes.npy")  # each word's byte offset (uint32)
 PAGE_STARTS = os.path.join("collocations", "page_starts.npy")  # the first word of each run of words of a page (int64)
 PAGE_IDS = os.path.join("collocations", "page_ids.npy")  # the page of each run (uint32)
 SENT_OFFSETS = os.path.join("collocations", "sent_offsets.npy")  # each sentence's first word, then their number
+# The columns of the collocation arrays of the words' forms and lemmas, beside those of their properties (no property
+# has a colon in its name)
+FORM, LEMMA = ":form", ":lemma"
+COLUMN_FILES = {FORM: "token_ids.npy", LEMMA: "attr_lemma_ids.npy"}
+VOCABULARY_HASHES = {FORM: "vocab_hashes.npy", LEMMA: "attr_lemma_vocab_hashes.npy"}
 
 
 def attribute_term(key, names):
@@ -50,6 +61,14 @@ def attribute_term(key, names):
     if all(name in names and value for name, value in pairs):
         return pairs
     return None
+
+
+class Term(NamedTuple):
+    """A term of word properties alone: its (name, value) pairs (see attribute_term), and the forms its group of the
+    query excludes (NOT, see term_expansion.expand_query_not), whose words are no hits of it"""
+
+    pairs: list
+    excluded: frozenset = frozenset()
 
 
 class MissingTokenTables(RuntimeError):
@@ -81,10 +100,127 @@ def _value_mask(db_path, name, values):
     return mask
 
 
+def _column(db_path, name):
+    """The column of the collocation arrays of a property of the words, or of their forms or lemmas (FORM, LEMMA)"""
+    file = COLUMN_FILES.get(name, f"attr_{name}_ids.npy")
+    return _mapped_npy(os.path.join(db_path, "collocations", file), os.path.join(db_path, INDEX))
+
+
+def _vocabulary_mask(db_path, column, words):
+    """Which words of the vocabulary of the forms or the lemmas (column FORM, LEMMA: their ids there) are words (as
+    the index has them: lemma:aimer for a lemma)"""
+    hashes = np.load(os.path.join(db_path, "collocations", VOCABULARY_HASHES[column]), mmap_mode="r")
+    wanted = {struct.unpack("<Q", hashlib.md5(word.encode("utf-8")).digest()[:8])[0] for word in words}
+    return np.isin(hashes, np.array(sorted(wanted), dtype=np.uint64))
+
+
+def _mask(db_path, column, values):
+    """Which values of a column (see _column) are each of values"""
+    if column in COLUMN_FILES:
+        return _vocabulary_mask(db_path, column, values)
+    return _value_mask(db_path, column, values)
+
+
+def _exclusions(db_path, names, excluded):
+    """The words of excluded forms (see Term): conditions on columns ((column, mask of its values) pairs, all met by
+    each of them), for its words, its lemmas, each of its forms with properties (aimer:pos:VERB) and terms"""
+    forms, lemmas, conditions = set(), set(), []
+    for key in excluded:
+        pairs = attribute_term(key, names)
+        if pairs is None:
+            word, pairs = split_properties(key, names)
+            column = LEMMA if word.startswith("lemma:") else FORM
+            if not pairs:
+                (lemmas if column == LEMMA else forms).add(word)
+                continue
+            if not os.path.exists(os.path.join(db_path, "collocations", COLUMN_FILES[column])):
+                continue
+            pairs = [(column, word)] + pairs
+        by_name = {}
+        for name, value in pairs:
+            by_name.setdefault(name, []).append(value)
+        conditions.append([(name, _mask(db_path, name, values)) for name, values in sorted(by_name.items())])
+    for column, words in ((FORM, forms), (LEMMA, lemmas)):
+        if words and os.path.exists(os.path.join(db_path, "collocations", COLUMN_FILES[column])):
+            conditions.append([(column, _vocabulary_mask(db_path, column, words))])
+    return conditions
+
+
+TABLE_HEAD = 4  # (see term_table)
+
+
+def term_table(addresses, masks, mask_starts, excluded_starts, excluded_terms):
+    """The table of terms _hit_of reads (int64): the number of columns, of terms, of words excluded, the address of
+    masks, then the address of each column (uint32 values of the words of the collocation arrays), for each term
+    where in masks its mask of the values of each column starts (-1 for none), then the same of each word excluded,
+    and the term of each. masks and the columns must be kept while the table is read."""
+    head = np.array([len(addresses), len(mask_starts), len(excluded_terms), masks.ctypes.data], dtype=np.int64)
+    assert len(head) == TABLE_HEAD
+    parts = (head, addresses, mask_starts.ravel(), excluded_starts.ravel(), excluded_terms)
+    return np.concatenate([np.asarray(part, dtype=np.int64) for part in parts])
+
+
+class TermMatcher:
+    """Which words of the collocation arrays are hits of terms (Term, or (name, value) pairs) of a database (its data
+    directory): for the compiled code, the columns the terms need (their addresses, while the matcher is kept) and
+    masks of their values (see _hit_of), and of the words they exclude"""
+
+    def __init__(self, db_path, terms, names):
+        terms = [term if isinstance(term, Term) else Term(term) for term in terms]
+        wanted = [
+            [(name, [v for n, v in term.pairs if n == name]) for name in sorted({n for n, _ in term.pairs})]
+            for term in terms
+        ]
+        exclusions = [
+            (t, conditions) for t, term in enumerate(terms) for conditions in _exclusions(db_path, names, term.excluded)
+        ]
+        column_names = sorted(
+            {name for conditions in wanted for name, _ in conditions}
+            | {name for _, conditions in exclusions for name, _ in conditions}
+        )
+        self.columns = tuple(_column(db_path, name) for name in column_names)
+        self.addresses = np.array([column.ctypes.data for column in self.columns], dtype=np.int64)
+        masks = []
+        self.mask_starts = np.full((len(terms), len(column_names)), -1, dtype=np.int64)
+        for t, conditions in enumerate(wanted):
+            for name, values in conditions:
+                self.mask_starts[t, column_names.index(name)] = sum(map(len, masks))
+                masks.append(_value_mask(db_path, name, values))
+        self.excluded_starts = np.full((len(exclusions), len(column_names)), -1, dtype=np.int64)
+        self.excluded_terms = np.array([t for t, _ in exclusions], dtype=np.int64)
+        for e, (_, conditions) in enumerate(exclusions):
+            for name, mask in conditions:
+                self.excluded_starts[e, column_names.index(name)] = sum(map(len, masks))
+                masks.append(mask)
+        self.masks = np.concatenate(masks) if masks else np.zeros(0, dtype=np.bool_)
+        self.n_terms = len(terms)
+        self.table = term_table(self.addresses, self.masks, self.mask_starts, self.excluded_starts, self.excluded_terms)
+        self.address = np.int64(self.table.ctypes.data)  # (for _hit_of, while the matcher is kept)
+
+    def simple(self):
+        """Whether the terms are one term of one property, which excludes no word, and its column of the collocation
+        arrays and its mask of values (see _scan); else the first column and the masks"""
+        simple = self.n_terms == 1 and len(self.columns) == 1 and len(self.excluded_terms) == 0
+        return simple, self.columns[0], self.masks[self.mask_starts[0, 0] :] if simple else self.masks
+
+    def matches(self, word):
+        """Whether the word at an index of the collocation arrays is a hit of one of the terms"""
+        values = [int(column[word]) for column in self.columns]
+
+        def met(starts):
+            return all(s < 0 or self.masks[s + v] for s, v in zip(starts.tolist(), values))
+
+        return any(
+            met(self.mask_starts[t])
+            and not any(met(self.excluded_starts[e]) for e in np.flatnonzero(self.excluded_terms == t))
+            for t in range(self.n_terms)
+        )
+
+
 class TermScan:
-    """The hits of terms of word properties (their (name, value) pairs, see attribute_term) in a database (its data
-    directory): in the rows of the sentence table of ranges (see start), a part of whole documents at a time (see
-    next)."""
+    """The hits of terms of word properties (Term, or their (name, value) pairs, see attribute_term) in a database
+    (its data directory): in the rows of the sentence table of ranges (see start), a part of whole documents at a time
+    (see next)."""
 
     def __init__(self, db_path, terms, budget, largest):
         index = os.path.join(db_path, INDEX)
@@ -97,24 +233,16 @@ class TermScan:
             _mapped_npy(os.path.join(db_path, name), index)
             for name in (SENT_OFFSETS, TOKEN_BYTES, PAGE_STARTS, PAGE_IDS)
         )
-        names = sorted({name for pairs in terms for name, _ in pairs})
-        self.columns = tuple(
-            _mapped_npy(os.path.join(db_path, "collocations", f"attr_{name}_ids.npy"), index) for name in names
-        )
-        # each term's masks of the values it has of each property it has (see _scan)
-        masks, self.mask_starts = [], np.full((len(terms), len(names)), -1, dtype=np.int64)
-        at = 0
-        for t, pairs in enumerate(terms):
-            for c, name in enumerate(names):
-                values = [value for n, value in pairs if n == name]
-                if values:
-                    masks.append(_value_mask(db_path, name, values))
-                    self.mask_starts[t, c] = at
-                    at += len(masks[-1])
-        self.masks = np.concatenate(masks) if masks else np.zeros(0, dtype=np.bool_)
+        self.matcher = TermMatcher(db_path, terms, property_names(db_path))
         self.n_terms = len(terms)
         self.first_budget, self.largest = min(budget, largest), largest
         self.start(self.all_rows())
+
+    def count(self):
+        """The number of hits of the first term in the database"""
+        offsets = self.arrays[0]
+        first, end = np.int64(offsets[0]), np.int64(offsets[-1])
+        return int(_count(first, end, self.matcher.address, *self.matcher.simple()))
 
     def all_rows(self):
         return np.array([[0, self.n_rows]], dtype=np.int64)
@@ -141,9 +269,8 @@ class TermScan:
             self.division_ids,
             self.sentences,
             *self.arrays,
-            self.columns,
-            self.masks,
-            self.mask_starts,
+            self.matcher.address,
+            *self.matcher.simple(),
         )
         # (the documents gone through: those before the next one's)
         self.end_key = None if self.k >= len(self.ranges) else int(self.starts[self.next_doc()]) << int(ROW_SHIFT)
@@ -297,6 +424,67 @@ def _division_from(division_ids, a, b, at):
     return low
 
 
+@numba.jit(nopython=True, cache=True, nogil=True, inline="always")
+def _hit_of(word, term, terms):
+    """Whether the word at index word of the collocation arrays is a hit of term, of the table of terms at address
+    terms (see term_table): it meets the term's conditions, and none of those of a word it excludes. Read by address
+    (see hits.load_u64): array arguments, counted references, would cost more than the test, for each word."""
+    n_columns = np.int64(load_u64(terms))
+    n_terms = np.int64(load_u64(terms + 8))
+    n_excluded = np.int64(load_u64(terms + 16))
+    masks = np.int64(load_u64(terms + 24))
+    columns = terms + 8 * TABLE_HEAD
+    starts = columns + 8 * n_columns
+    excluded_starts = starts + 8 * n_terms * n_columns
+    excluded_terms = excluded_starts + 8 * n_excluded * n_columns
+    for c in range(n_columns):
+        s = np.int64(load_u64(starts + 8 * (term * n_columns + c)))
+        if s >= 0 and load_u8(masks + s + np.int64(load_u32(np.int64(load_u64(columns + 8 * c)) + 4 * word))) == 0:
+            return False
+    for e in range(n_excluded):
+        if np.int64(load_u64(excluded_terms + 8 * e)) == term:
+            excluded = True
+            for c in range(n_columns):
+                s = np.int64(load_u64(excluded_starts + 8 * (e * n_columns + c)))
+                if s >= 0:
+                    value = np.int64(load_u32(np.int64(load_u64(columns + 8 * c)) + 4 * word))
+                    if load_u8(masks + s + value) == 0:
+                        excluded = False
+                        break
+            if excluded:
+                return False
+    return True
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def no_term_hit(word, terms):
+    """Whether the word at index word of the collocation arrays is a hit of none of the terms of the table at address
+    terms (see term_table): yes, without any (None). An "is None" test of its own, which numba takes out when
+    compiling for None."""
+    if terms is not None:
+        for term in range(np.int64(load_u64(terms + 8))):
+            if _hit_of(word, term, terms):
+                return False
+    return True
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _count(first, end, terms, simple, column, mask):
+    """The number of words from index first to end of the collocation arrays that are hits of the first term of the
+    table at address terms (see term_table; with simple, of one property, which column has, of the values of mask:
+    see TermMatcher.simple)"""
+    n = 0
+    if simple:
+        for t in range(first, end):
+            if mask[np.int64(column[t])]:
+                n += 1
+    else:
+        for t in range(first, end):
+            if _hit_of(t, 0, terms):
+                n += 1
+    return n
+
+
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _scan(
     ranges,
@@ -310,19 +498,17 @@ def _scan(
     token_bytes,
     page_starts,
     page_ids,
-    columns,
-    masks,
-    mask_starts,
+    matcher,
+    one,
+    column,
+    mask,
 ):
-    """The hits of terms (see TermScan) in the rows of ranges, from row (of range k) on, document after document until
-    there are budget: their keys and fields (see hits.encode), and the term of each, in text order (a word's in the
-    order of the terms); then where the next document starts (k, row). A word is a hit of term t if each column c
-    (its words' values of a property) for which mask_starts[t, c] >= 0 has a value v there with masks[mask_starts[t,
-    c] + v]."""
-    n_terms, n_columns = mask_starts.shape
-    one = n_terms == 1 and n_columns == 1  # (the usual term, of one property: its words told at once)
-    column = columns[0]
-    mask = masks[mask_starts[0, 0] :] if one else masks
+    """The hits of the terms of the table at address matcher (see term_table) in the rows of ranges, from row (of range
+    k) on, document after document until there are budget: their keys and fields (see hits.encode), and the term of
+    each, in text order (a word's in the order of the terms); then where the next document starts (k, row). A word is
+    a hit of term t as _hit_of tells; with one, the usual term, of one property, as column and mask tell (see
+    TermMatcher.simple)."""
+    n_terms = np.int64(load_u64(matcher + 8))
     size = max(16, budget)
     keys = np.empty(size, np.uint64)
     fields = np.empty((size, 5), np.uint32)
@@ -354,13 +540,7 @@ def _scan(
         else:
             for t in range(first, end):
                 for term in range(n_terms):
-                    kept = True
-                    for c in range(n_columns):
-                        s = mask_starts[term, c]
-                        if s >= 0 and not masks[s + np.int64(columns[c][t])]:
-                            kept = False
-                            break
-                    if kept:
+                    if _hit_of(t, term, matcher):
                         found[m] = t
                         found_terms[m] = term
                         m += 1

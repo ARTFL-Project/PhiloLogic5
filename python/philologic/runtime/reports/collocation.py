@@ -16,11 +16,19 @@ from typing import Any
 import numba
 import numpy as np
 
+from philologic.runtime.attribute_terms import TermMatcher, no_term_hit
 from philologic.runtime.DB import DB
 from philologic.runtime.exceptions import BadRequest, NotFound
 from philologic.runtime.hitlist_dir import get_hitlist_dir
 from philologic.runtime.MetadataQuery import bulk_load_metadata
-from philologic.runtime.Query import MAX_DISTANCE, get_word_groups, phrase_lengths, rewrite_terms_file, split_terms
+from philologic.runtime.Query import (
+    MAX_DISTANCE,
+    get_word_groups,
+    phrase_lengths,
+    query_terms,
+    rewrite_terms_file,
+    split_terms,
+)
 from philologic.runtime.QuerySyntax import group_terms, parse_query
 from philologic.runtime.sql_validation import validate_request_column
 from philologic.runtime.word_properties import (
@@ -150,11 +158,13 @@ def _nb_fused_count_filtered(
     prop_allowed,
     other_ids,
     other_excluded,
+    query_terms,
 ):
     """_nb_fused_count with the words filtered further: within max_dist of the hit when max_dist >= 0 (see
     _nb_span_with), with a kept value of each word property of prop_columns (see word_properties.property_masks;
-    None for any), and not of other_excluded in the other vocabulary: other_ids has the lemma of each word when word
-    forms are counted, its form when lemmas are (None to leave none out)."""
+    None for any), not of other_excluded in the other vocabulary: other_ids has the lemma of each word when word
+    forms are counted, its form when lemmas are (None to leave none out), and no hit of the query's terms of word
+    properties alone (the address of their table, see attribute_terms.no_term_hit; None without any)."""
     n = len(sent_indices)
     nt = numba.config.NUMBA_NUM_THREADS
     local_counts = np.zeros((nt, vocab_size), dtype=np.int64)
@@ -169,7 +179,7 @@ def _nb_fused_count_filtered(
             if pos != q_pos and (max_dist < 0 or _nb_span_with(pos, q_pos, q_end) <= max_dist):
                 token = count_ids[j]
                 if not is_filtered[token] and _nb_word_kept(j, prop_columns, prop_allowed):
-                    if _nb_other_kept(j, other_ids, other_excluded):
+                    if _nb_other_kept(j, other_ids, other_excluded) and no_term_hit(j, query_terms):
                         local_counts[tid, token] += 1
             pos += 1
     return local_counts
@@ -188,6 +198,7 @@ def _nb_gather_grouped(
     prop_allowed,
     other_ids,
     other_excluded,
+    query_terms,
     max_dist,
     hit_word_offsets,
     out_tokens,
@@ -224,6 +235,8 @@ def _nb_gather_grouped(
                 ok = _nb_word_kept(j, prop_columns, prop_allowed)
             if ok:
                 ok = _nb_other_kept(j, other_ids, other_excluded)
+            if ok:
+                ok = no_term_hit(j, query_terms)
             out_valid[w] = ok
             pos += 1
 
@@ -405,6 +418,7 @@ def _vectorized_collocation(
     map_field_info=None,
     properties=(),
     other_list=(),
+    terms=(),
 ):
     """Fully vectorized collocation counting using columnar numpy arrays.
 
@@ -413,7 +427,8 @@ def _vectorized_collocation(
     Collocates are counted around each hit, so that each count is the number of hits a search for the query and the
     collocate finds (in the sentence or within collocate_distance words). The words of filter_list are not counted,
     nor those without a kept value of each word property of properties ((name, values) pairs), nor those of
-    other_list in the other vocabulary (lemmas when word forms are counted, word forms when lemmas are).
+    other_list in the other vocabulary (lemmas when word forms are counted, word forms when lemmas are), nor the hits
+    of terms, the query's terms of word properties alone (see Query.query_terms).
     """
     colloc_dir = os.path.join(db_path, "collocations")
 
@@ -459,7 +474,9 @@ def _vectorized_collocation(
     #  Word property arrays, and the query's words of the other vocabulary, if any
     prop_columns, prop_allowed = property_masks(db_path, properties)
     other_ids, other_excluded = _other_vocabulary_filter(colloc_dir, count_lemmas, other_list)
-    filtered = prop_columns is not None or other_ids is not None
+    matcher = TermMatcher(db_path, terms, property_names(db_path)) if terms else None  # (kept while counting)
+    terms_table = None if matcher is None else matcher.address
+    filtered = prop_columns is not None or other_ids is not None or terms_table is not None
 
     #  Parallel binary search (all hits at once)
     hit_keys = np.ascontiguousarray(all_hits[:, :6])
@@ -484,6 +501,7 @@ def _vectorized_collocation(
                 prop_allowed,
                 other_ids,
                 other_excluded,
+                terms_table,
             )
         if collocate_distance is not None:
             return _nb_fused_count_distance(
@@ -561,6 +579,7 @@ def _vectorized_collocation(
         prop_allowed,
         other_ids,
         other_excluded,
+        terms_table,
         _max_dist,
         hit_word_offsets,
         out_tokens,
@@ -830,6 +849,7 @@ def collocation_results(request, config):
             map_field_info=map_field_info,
             properties=filters.properties,
             other_list=other_list,
+            terms=query_terms(db, request.q),
         )
 
     collocation_object["results_length"] = total_hits
