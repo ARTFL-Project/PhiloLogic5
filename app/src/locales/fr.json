@@ -456,6 +456,7 @@
         "wordAttributeExample": "syntaxe. Par exemple :",
         "combineLemma": "Vous pouvez combiner les recherches de lemme et d'attribut :",
         "multipleAttributes": "Vous pouvez utiliser plusieurs attributs :",
+        "attributeAlone": "Un attribut seul trouve tous les mots qui l'ont, dans les expressions et les cooccurrences aussi :",
         "multiWordLemma": "Les lemmes composés de plusieurs mots (par exemple « parce que ») sont stockés avec les espaces remplacés par des soulignements. Utilisez un souligné à la place de l'espace :",
         "metadataSearches": "Recherches de métadonnées",
         "metadataDescription": "Les recherches de métadonnées suivent leurs propres conventions :",

@@ -92,6 +92,11 @@
                             <code class="code-block">charles:pos:PROPN:ner:PERS</code>.
                         </li>
                         <li>
+                            {{ $t('searchTips.attributeAlone') }}
+                            <code class="code-block">pos:ADJ</code>,
+                            <code class="code-block">pos:ADJ king</code>.
+                        </li>
+                        <li>
                             {{ $t('searchTips.multiWordLemma') }}
                             <code class="code-block">lemma:parce_que</code>.
                         </li>

@@ -282,8 +282,10 @@ A `Dockerfile` is included for containerized deployment:
 
 ```bash
 docker build -t philologic5 .
-docker run -p 8000:8000 -v /path/to/databases:/var/www/html/philologic philologic5
+docker run -p 8000:8000 --ulimit memlock=-1 -v /path/to/databases:/var/www/html/philologic philologic5
 ```
+
+`--ulimit memlock=-1` lets searches keep the small tables of the word indexes in memory.
 
 In the container, Gunicorn binds directly to port 8000 (no reverse proxy needed inside the container).
 
@@ -311,6 +313,14 @@ sudo ./install.sh
 ```
 
 The installer will remove and recreate `/var/lib/philologic5/` but preserves your `gunicorn.conf.py` customizations and `/etc/philologic/philologic5.cfg`. Existing databases are not affected (they live under `database_root`).
+
+Databases loaded before version 5.5 need their word index converted once (`data/hits.lmdb`, written beside the old `data/words.lmdb`, which the version before keeps reading, so this can be done before upgrading):
+
+```bash
+/var/lib/philologic5/philologic_env/bin/python3 -m philologic.utils.compact_index --cores 8 /path/to/database ...
+```
+
+Once the upgraded server searches them, `data/words.lmdb` and `data/overflow_words` can be removed. A database without `data/collocations` needs `extras/migrate.py` instead, which converts it too.
 
 After upgrading, restart Gunicorn:
 

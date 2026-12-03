@@ -456,6 +456,7 @@
         "wordAttributeExample": "syntax. For example:",
         "combineLemma": "You can combine lemma and attribute searches:",
         "multipleAttributes": "You can use multiple attributes:",
+        "attributeAlone": "An attribute alone finds every word that has it, in phrases and co-occurrences too:",
         "multiWordLemma": "Multi-word lemmas (e.g. the French compound \"parce que\") are stored with whitespace collapsed to underscores. Query them with an underscore instead of a space:",
         "metadataSearches": "Metadata Searches",
         "metadataDescription": "Metadata searches have their own conventions:",
