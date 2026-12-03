@@ -567,3 +567,55 @@ def test_regex_of_words_with_a_property(tmp_path):
         assert term_expansion.expand_query_not(split, frequency_file, out, True, True) == excluded, query
         assert out.getvalue() == terms, query
         assert term_expansion.excluded_forms(split, frequency_file, True, True) == excluded, query
+
+
+@pytest.mark.unit
+def test_words_with_properties_in_each_spelling(tmp_path):
+    """A word with properties (maison:pos:NOUN) is each form its word expands to (maiſon, maîson) that the index has
+    with them (in its LMDB, or as an overflow file), a regex of it too, besides those word_forms.lmdb has; quoted, an
+    exact form; with none, as it is"""
+    import io
+
+    import lmdb
+    import numpy as np
+
+    from philologic.runtime.hits import OVERFLOW_DIR, overflow_name
+
+    data = tmp_path / "data"
+    (data / "frequencies").mkdir(parents=True)
+    (data / "collocations").mkdir()
+    for name in ("pos", "tag"):
+        np.save(data / "collocations" / f"attr_{name}_ids.npy", np.zeros(1, dtype=np.uint32))
+    stored = ("maison:pos:NOUN", "maiſon:pos:NOUN", "maîson:pos:VERB", "maison:tag:NC", "chât:pos:NOUN")
+    tables = {
+        "frequencies/normalized_word_frequencies.lmdb": {
+            "maison": "maison\x00maiſon\x00maîson",
+            "chat": "chat\x00chât",
+        },
+        "frequencies/word_forms.lmdb": {key: "" for key in stored + ("chat:pos:NOUN",)},
+        "hits.lmdb": {key: "1" for key in stored},
+    }
+    (data / OVERFLOW_DIR).mkdir()
+    (data / OVERFLOW_DIR / overflow_name("chat:pos:NOUN")).write_bytes(b"1")  # (a key of many hits)
+    for name, values in tables.items():
+        env = lmdb.open(str(data / name), map_size=1 << 20)
+        with env.begin(write=True) as txn:
+            for key, value in values.items():
+                txn.put(key.encode(), value.encode())
+        env.close()
+    frequency_file = str(data / "frequencies" / "normalized_word_frequencies")
+    for query, terms, excluded in (
+        ("maison:pos:NOUN", "maison:pos:NOUN\nmaiſon:pos:NOUN\n", [set()]),
+        ("Maison:pos:NOUN", "maison:pos:NOUN\nmaiſon:pos:NOUN\n", [set()]),
+        ('"maison:pos:NOUN"', "maison:pos:NOUN\n", [set()]),
+        ("maison:pos:NOUN:tag:NC", "maison:pos:NOUN:tag:NC\n", [set()]),
+        ("mais.*:pos:NOUN", "maison:pos:NOUN\nmaiſon:pos:NOUN\n", [set()]),
+        ("chat NOT maison:pos:NOUN", "chat\nchât\n", [{"maison:pos:NOUN", "maiſon:pos:NOUN"}]),
+        ("chat:pos:NOUN", "chat:pos:NOUN\nchât:pos:NOUN\n", [set()]),
+        ("maison:pos:ADJ", "maison:pos:ADJ\n", [set()]),
+    ):
+        split = split_terms(group_terms(parse_query(query)))
+        out = io.StringIO()
+        assert term_expansion.expand_query_not(split, frequency_file, out, True, True) == excluded, query
+        assert out.getvalue() == terms, query
+        assert term_expansion.excluded_forms(split, frequency_file, True, True) == excluded, query

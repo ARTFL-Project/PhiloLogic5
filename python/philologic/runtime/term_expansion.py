@@ -8,7 +8,7 @@ scanning, LEMMA/ATTR expansion, NOT-term exclusion, and autocomplete.
 import heapq
 import os
 import shutil
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import groupby
 
 import lmdb
@@ -374,22 +374,66 @@ def _expand_positive(
     forms_env: lmdb.Environment | None = None,
     names=frozenset(),
     flatten_ligatures: bool = False,
+    has_key=None,
 ) -> list[str]:
     """Expand one positive token to the list of index lookup keys: the forms of each of its variants (see
-    _variants)."""
+    _variants), and with the index (has_key, see _index_keys), those of each spelling of a word with properties (see
+    _with_spellings)."""
+
+    def expand(variant):
+        expanded = _expand_positive_token(kind, variant, txn, ascii_conversion, lowercase, forms_env, names)
+        return _with_spellings(kind, variant, expanded, txn, ascii_conversion, lowercase, forms_env, names, has_key)
+
     variants = _variants(kind, token, flatten_ligatures)
     if len(variants) == 1:
-        return _expand_positive_token(kind, variants[0], txn, ascii_conversion, lowercase, forms_env, names)
+        return expand(variants[0])
     forms = Forms()
     seen: set[str] = set()
     for variant in variants:
-        expanded = _expand_positive_token(kind, variant, txn, ascii_conversion, lowercase, forms_env, names)
+        expanded = expand(variant)
         forms.cut = forms.cut or getattr(expanded, "cut", False)
         for form in expanded:
             if form not in seen:
                 seen.add(form)
                 forms.append(form)
     return forms
+
+
+def _word_and_properties(kind: str, token: str, names):
+    """The word of a word with properties (aimer:pos:VERB, a regex of a word too; quoted, "aimer:pos:VERB", an exact
+    form), as a token of the kind it is (quoted, or not), the properties that follow it, and their (name, value) pairs;
+    None for other tokens, those of lemmas among them, which are as the source has them, and terms of properties
+    alone"""
+    text = quoted_text(token) if kind == "QUOTE" else token
+    if kind not in ("ATTR", "QUOTE") or attribute_term(text, names):
+        return None
+    word, pairs = split_properties(text, names)
+    if not pairs or not word:
+        return None
+    return (f'"{word}"' if kind == "QUOTE" else word), text[len(word) :], pairs
+
+
+def _with_spellings(kind, token, expanded, txn, ascii_conversion, lowercase, forms_env, names, has_key):
+    """The keys of a word with properties (see _word_and_properties): those of each form its word expands to as a word
+    alone does (maison: maiſon, maîson), which the index has with each of them (has_key, see _index_keys); with a
+    regex, besides those of word_forms.lmdb (expanded, see _forms_keys). expanded otherwise, or without the index, or
+    if none has them, or if the regex expands to more words than a search does (see REGEX_EXPANSION_CAP)."""
+    parts = None if has_key is None else _word_and_properties(kind, token, names)
+    if parts is None:
+        return expanded
+    word, properties, pairs = parts
+    word_kind = "QUOTE" if kind == "QUOTE" else "TERM"
+    spellings = _expand_positive(word_kind, word, txn, ascii_conversion, lowercase)
+    if getattr(spellings, "cut", False):
+        return expanded
+    keys = [
+        f"{form}{properties}" for form in spellings if all(has_key(f"{form}:{name}:{value}") for name, value in pairs)
+    ]
+    if not keys:
+        return expanded
+    if kind == "ATTR" and _is_regex_pattern(word) and forms_env is not None:
+        return list(dict.fromkeys(list(expanded) + keys))
+    return keys
 
 
 def _expand_positive_token(
@@ -457,11 +501,23 @@ def _expand_exclude(
     forms_env: lmdb.Environment | None = None,
     names=frozenset(),
     flatten_ligatures: bool = False,
+    has_key=None,
 ) -> set[str]:
-    """Expand one NOT token to the set of forms to exclude: those of each of its variants (see _variants)."""
+    """Expand one NOT token to the set of forms to exclude: those of each of its variants (see _variants), and with
+    the index (has_key, see _index_keys), those of each spelling of a word with properties (see _with_spellings)."""
     return set().union(
         *(
-            _expand_exclude_token(kind, variant, txn, ascii_conversion, lowercase, forms_env, names)
+            _with_spellings(
+                kind,
+                variant,
+                _expand_exclude_token(kind, variant, txn, ascii_conversion, lowercase, forms_env, names),
+                txn,
+                ascii_conversion,
+                lowercase,
+                forms_env,
+                names,
+                has_key,
+            )
             for variant in _variants(kind, token, flatten_ligatures)
         )
     )
@@ -548,12 +604,29 @@ def _group_parts(group):
     return list(group), []
 
 
-def _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures):
+def _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key=None):
     """The set of forms the NOT tokens exclude_specs of a group exclude (see _expand_exclude)"""
     excl: set[str] = set()
     for kind, token in exclude_specs:
-        excl |= _expand_exclude(kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+        excl |= _expand_exclude(
+            kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key
+        )
     return excl
+
+
+@contextmanager
+def _index_keys(db_path):
+    """Whether the index of a database (its data directory) has a key: in its LMDB, or as an overflow file (see
+    _with_spellings); None if it has no index"""
+    index = os.path.join(db_path, INDEX)
+    if not os.path.exists(index):
+        yield None
+        return
+    overflow = os.path.join(db_path, OVERFLOW_DIR)
+    with lmdb_env(index) as env, env.begin(buffers=True) as txn:
+        yield lambda key: (
+            txn.get(key.encode("utf-8")) is not None or os.path.exists(os.path.join(overflow, overflow_name(key)))
+        )
 
 
 def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatures=False):
@@ -562,9 +635,13 @@ def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_l
     forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
     forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
     names = property_names(db_path)
-    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn:
+    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn, _index_keys(
+        db_path
+    ) as has_key:
         return [
-            _excluded(_group_parts(group)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+            _excluded(
+                _group_parts(group)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key
+            )
             for group in split
         ]
 
@@ -588,7 +665,9 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
     first = True
     exclusions = []
 
-    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn:
+    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn, _index_keys(
+        db_path
+    ) as has_key:
         for group in split:
             if not first:
                 try:
@@ -606,14 +685,16 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
             pos_forms: list[str] = []
             for kind, token in pos_group:
                 for form in _expand_positive(
-                    kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures
+                    kind, token, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key
                 ):
                     if form not in seen:
                         seen.add(form)
                         pos_forms.append(form)
 
             # Set of forms to exclude
-            excl = _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures)
+            excl = _excluded(
+                exclude_specs, txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key
+            )
             exclusions.append(excl)
             # Write filtered forms, one per line
             for form in pos_forms:

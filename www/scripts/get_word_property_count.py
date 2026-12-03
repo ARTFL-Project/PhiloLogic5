@@ -17,23 +17,23 @@ OBJECT_LEVEL = {"doc": 6, "div1": 5, "div2": 4, "div3": 3, "para": 2, "sent": 1}
 OBJ_DICT = {"doc": 1, "div1": 2, "div2": 3, "div3": 4, "para": 5, "sent": 6, "word": 7}
 
 # Term kinds that can carry a word property, and the kind they become once they do
-PROPERTY_KINDS = {"TERM": "ATTR", "QUOTE": "ATTR", "LEMMA": "LEMMA_ATTR"}
+PROPERTY_KINDS = {"TERM": "ATTR", "QUOTE": "QUOTE", "LEMMA": "LEMMA_ATTR"}
 
 
 def with_property(group, word_property, value):
     """Rewrite a single-word term group so that each of its terms carries word_property=value.
 
     `love | light` becomes `love:pos:NOUN | light:pos:NOUN`, `lemma:love` becomes `lemma:love:pos:NOUN`
-    and a quoted word, which stands for that exact form, becomes `love:pos:NOUN`. Returns None if the
-    group can't be broken down by a property, e.g. because it already specifies one.
+    and a quoted word, which stands for that exact form, becomes `"love:pos:NOUN"`, that form with it. Returns None if
+    the group can't be broken down by a property, e.g. because it already specifies one.
     """
     rewritten = []
     for kind, token in group:
         if kind in ("OR", "NOT"):
             rewritten.append((kind, token))
         elif kind in PROPERTY_KINDS:
-            word = token.strip('"')
-            rewritten.append((PROPERTY_KINDS[kind], f"{word}:{word_property}:{value}"))
+            word = f"{quoted_text(token) if kind == 'QUOTE' else token}:{word_property}:{value}"
+            rewritten.append((PROPERTY_KINDS[kind], f'"{word}"' if kind == "QUOTE" else word))
         else:
             return None
     return rewritten
@@ -57,7 +57,8 @@ def with_value(group, word_property, value, names, ids):
     """The query of the hits of a single-word group whose word has word_property=value (ids: the ids of its values,
     see word_properties.value_ids), for a group a term of which has properties already (see has_properties): each term
     gets it (pos:NOUN:tag:NC, love:pos:NOUN:tag:NC), or has it instead of a regex of it (pos:ADJ for pos:A.*), but
-    those with another value of it, which have no such hits; the words the group excludes (NOT) stay as they are"""
+    those with another value of it, which have no such hits; quoted terms stay quoted, exact forms, and the words the
+    group excludes (NOT) as they are"""
     terms, excluded = [], []
     for kind, token in group:
         if excluded or kind == "NOT":
@@ -72,7 +73,8 @@ def with_value(group, word_property, value, names, ids):
         elif has != value and (has in ids or not _is_regex_pattern(has) or not re.fullmatch(has, value)):
             continue  # (as attribute_terms._value_mask reads values)
         parts = [word] if word is not None else []
-        terms.append(":".join(parts + [f"{name}:{value if name == word_property else v}" for name, v in pairs]))
+        term = ":".join(parts + [f"{name}:{value if name == word_property else v}" for name, v in pairs])
+        terms.append(f'"{term}"' if kind == "QUOTE" else term)
     return " ".join([" | ".join(terms)] + excluded)
 
 
