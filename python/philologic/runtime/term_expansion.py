@@ -15,6 +15,7 @@ import lmdb
 import regex as re
 from unidecode import unidecode
 
+from philologic.runtime.attribute_terms import attribute_term
 from philologic.runtime.hits import INDEX, OVERFLOW_DIR, overflow_count, overflow_name, stored_count
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import quoted_text
@@ -416,11 +417,15 @@ def _expand_positive_token(
             return [token]
     elif kind == "QUOTE":
         inner = quoted_text(token)
+        if attribute_term(inner, names):  # (as it is: see attribute_terms)
+            return [inner]
         if _is_regex_pattern(inner):  # accent-sensitive, as quoted words: matched against the forms as they are
             norm_prefix, _ = _normalize_pattern(inner, lowercase)
             return _lmdb_expand_term(txn, norm_prefix, form_pattern=inner)
         return [inner] if inner else []
     elif kind in ("LEMMA", "LEMMA_ATTR", "ATTR"):
+        if kind == "ATTR" and attribute_term(token, names):  # (as it is: see attribute_terms)
+            return [token]
         if _is_regex_pattern(token) and forms_env is not None:
             return _forms_keys(kind, token, forms_env, names)
         return [token]
@@ -485,11 +490,15 @@ def _expand_exclude_token(
             return {token}
     elif kind == "QUOTE":
         inner = quoted_text(token)
+        if attribute_term(inner, names):
+            return {inner}
         if _is_regex_pattern(inner):
             norm_prefix, _ = _normalize_pattern(inner, lowercase)
             return set(_lmdb_expand_term(txn, norm_prefix, form_pattern=inner))
         return {inner}
     elif kind in ("LEMMA", "LEMMA_ATTR", "ATTR"):
+        if kind == "ATTR" and attribute_term(token, names):
+            return {token}
         if _is_regex_pattern(token) and forms_env is not None:
             return set(_forms_keys(kind, token, forms_env, names))
         return {token}

@@ -1,12 +1,14 @@
 """Write the word index of databases loaded before this version of PhiloLogic in its format (see runtime/hits.py):
 data/hits.lmdb and data/overflow_hits, about 15 bytes a hit, and the small tables searches read with it
 (collocations/doc_sentences.npy and division_ids.npy), from data/words.lmdb and data/overflow_words, 36 bytes a hit,
-which are left as they are (remove them once the database is searched with the new index). The hits of every key are
-checked: made back into rows, they are those of the old index. A key's hits out of order (as for some lemmas with a
-space of old loads) are sorted, and reported. A word's (or a lemma's) hits of its most common value of an attribute
-(aimer:pos:VERB) are stored as those of the word but those of its other values (their indexes among the word's),
-once checked to be the same (see derive_common_values). Databases that have the index are left alone, unless --force
-is given.
+which are left as they are (remove them once the database is searched with the new index); for a database with word
+properties, the byte offset and page of each word, which searches of properties alone read (collocations/
+token_bytes.npy, page_starts.npy and page_ids.npy, see runtime/attribute_terms.py), from the new index. The hits of
+every key are checked: made back into rows, they are those of the old index. A key's hits out of order (as for some
+lemmas with a space of old loads) are sorted, and reported. A word's (or a lemma's) hits of its most common value of
+an attribute (aimer:pos:VERB) are stored as those of the word but those of its other values (their indexes among the
+word's), once checked to be the same (see derive_common_values). Databases that have the index are left alone,
+unless --force is given (but for the byte offsets and pages of their words, written if they have none).
 It needs the database's collocation arrays (data/collocations, see extras/migrate.py), and takes about as much space
 again as half of the old index. Run it as a user who can write the databases' data directories; --cores, the
 processes it converts in (4 by default).
@@ -25,20 +27,28 @@ import numba
 import numpy as np
 
 from philologic.loadtime.Loader import merge_indexes, open_index
+from philologic.runtime.attribute_terms import PAGE_IDS, PAGE_STARTS, TOKEN_BYTES
 from philologic.runtime.hits import (
+    BYTE,
     DIVISION_IDS,
     DOC_SENTENCES,
     INDEX,
     MAX_ROWS,
     OVERFLOW_DIR,
+    PAGE,
+    POS_MASK,
     ROW_COLUMNS,
+    ROW_SHIFT,
     SENTENCES,
     compact,
     derived_value,
     division_tables,
     doc_starts,
+    field_at,
+    hits_layout,
     hits_of,
     index_hits,
+    key_at,
     keys_of,
     materialized,
     overflow_count,
@@ -47,6 +57,7 @@ from philologic.runtime.hits import (
     stored_count,
     value_bytes,
 )
+from philologic.runtime.word_properties import property_names
 from philologic.utils.processes import process_pool
 
 OLD_INDEX = "words.lmdb"
@@ -368,6 +379,70 @@ def derive_common_values(index, overflow, overflow_words, cores, new_index, new_
     return len(derived), sum(stored_count(value) for value in derived.values())
 
 
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _scatter(lay, offsets, token_ids, w, token_bytes, token_pages):
+    """Put the byte offset and the page of each hit of word w of the collocation arrays (its hits: the value of layout
+    lay[:, 0]) at its word there (see runtime/attribute_terms.py). Returns their number, -1 - i if hit i isn't a word
+    w of the arrays or isn't after the one before."""
+    previous = np.uint64(0)
+    for i in range(lay[0, 0]):
+        key = key_at(lay, 0, i)
+        if i and key <= previous:
+            return -1 - i
+        previous = key
+        row = np.int64(key >> ROW_SHIFT)
+        t = np.int64(offsets[row]) + np.int64(key & POS_MASK) - 1
+        if row + 1 >= len(offsets) or t >= np.int64(offsets[row + 1]) or token_ids[t] != w:
+            return -1 - i
+        token_bytes[t] = field_at(lay, 0, i, BYTE)
+        token_pages[t] = field_at(lay, 0, i, PAGE)
+    return lay[0, 0]
+
+
+def _save(db_path, name, array):
+    path = os.path.join(db_path, name)
+    np.save(f"{path}.tmp.npy", array)
+    os.replace(f"{path}.tmp.npy", path)
+
+
+def write_token_tables(db_path, overflow_words):
+    """Write the byte offset and the page of each word of the collocation arrays of a database (its data directory) with
+    word properties, for terms of properties alone (see runtime/attribute_terms.py): those of its hits in the index,
+    each word's (its form's) checked to be at its word, every word once. Returns what was done, None for a database
+    without word properties."""
+    if not property_names(db_path):
+        return None
+    colloc = os.path.join(db_path, "collocations")
+    token_ids = np.load(os.path.join(colloc, "token_ids.npy"), mmap_mode="r")
+    offsets = np.load(os.path.join(colloc, "sent_offsets.npy"), mmap_mode="r")
+    vocab_offsets = np.load(os.path.join(colloc, "vocab_offsets.npy"))
+    with open(os.path.join(colloc, "vocab_strings.bin"), "rb") as strings_file:
+        strings = strings_file.read()
+    n = len(token_ids)
+    token_bytes = np.zeros(n, np.uint32)
+    token_pages = np.zeros(n, np.uint32)
+    filled = 0
+    with _values(os.path.join(db_path, INDEX), os.path.join(db_path, OVERFLOW_DIR), overflow_words) as value_of:
+        for w in range(len(vocab_offsets) - 1):
+            form = strings[vocab_offsets[w] : vocab_offsets[w + 1]].decode("utf8")
+            hits = index_hits(value_of, form)
+            if hits is None:  # (a word with no hits: the count tells)
+                continue
+            done = _scatter(hits_layout(hits), offsets, token_ids, w, token_bytes, token_pages)
+            if done < 0:
+                raise ConversionError(f"{form}: its hit {-1 - done} isn't a word {form} of the collocation arrays")
+            filled += done
+    if filled != n:
+        raise ConversionError(f"the index has {filled:,} of the {n:,} words of the collocation arrays")
+    # the pages: each run of words of a page
+    starts = np.flatnonzero(token_pages[1:] != token_pages[:-1]) + 1
+    starts = np.concatenate([np.zeros(min(n, 1), np.int64), starts.astype(np.int64)])
+    _save(db_path, PAGE_STARTS, starts)
+    _save(db_path, PAGE_IDS, token_pages[starts])
+    _save(db_path, TOKEN_BYTES, token_bytes)  # (last: a database with it has them all)
+    return f"the byte offsets and pages of {n:,} words ({len(starts):,} runs of a page)"
+
+
 def overflow_keys(db_path):
     """The keys of the overflow files of a database (its data directory), as its db.locals.py has them"""
     from philologic.Config import DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER, Config
@@ -452,6 +527,7 @@ def convert(db_path, cores, overflow_words=None):
         _remove(replaced)
     else:
         os.rename(tmp_index, index)
+    tables_done = write_token_tables(db_path, overflow_words)
 
     def size(path):
         if os.path.isfile(path):
@@ -468,6 +544,8 @@ def convert(db_path, cores, overflow_words=None):
     if sorted_keys:
         shown = ", ".join(sorted_keys[:20]) + (" ..." if len(sorted_keys) > 20 else "")
         summary += f"; {len(sorted_keys)} keys whose hits were out of order, sorted: {shown}"
+    if tables_done:
+        summary += f"; {tables_done}"
     return summary
 
 
@@ -488,12 +566,19 @@ def main(databases, force=False, cores=4):
             print(f"{database}: no sentence table ({SENTENCES}): run extras/migrate.py first", file=sys.stderr)
             failed = True
             continue
-        if not os.path.exists(os.path.join(db_path, OLD_INDEX)):
+        if not os.path.exists(os.path.join(db_path, OLD_INDEX)) and not os.path.exists(os.path.join(db_path, INDEX)):
             print(f"{database}: no {OLD_INDEX} to convert", file=sys.stderr)
             failed = True
             continue
         if not force and os.path.exists(os.path.join(db_path, INDEX)):
-            print(f"{database}: already has {INDEX}", flush=True)
+            if property_names(db_path) and not os.path.exists(os.path.join(db_path, TOKEN_BYTES)):
+                try:
+                    print(f"{database}: already has {INDEX}; {write_token_tables(db_path, overflow_keys(db_path))}")
+                except ConversionError as error:
+                    print(f"{database}: its words' byte offsets and pages not written: {error}", file=sys.stderr)
+                    failed = True
+            else:
+                print(f"{database}: already has {INDEX}", flush=True)
             continue
         try:
             print(f"{database}: {convert(db_path, cores)}", flush=True)
