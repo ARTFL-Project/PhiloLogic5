@@ -416,3 +416,14 @@ def test_words_with_several_properties_at_once(tmp_path):
         expected = rows(text.hits((text.forms == f) & text.of([("pos", p), ("tag", t)])), text.division_ids)
         assert np.array_equal(rows(hits, text.division_ids), expected), key
         assert np.array_equal(rows(alone, text.division_ids), expected), key
+
+
+@pytest.mark.unit
+def test_values_as_they_are_before_regexes(tmp_path):
+    """A term's value with regex characters (P+D) is that value if the property has it, else a regex"""
+    text = Text(np.random.default_rng(5), tmp_path / "db")
+    tags = np.array(["NN", "N+", "VB", "JJ"], dtype=object)
+    np.save(os.path.join(text.path, "collocations", "attr_tag_vocab.npy"), tags)
+    for value, ids in (("N+", [1]), ("N.*", [0, 1]), ("N+N", [0])):
+        matcher = TermMatcher(text.path, [[("tag", value)]], {"pos", "tag"})
+        assert [matcher.matches(w) for w in range(len(text.rows))] == np.isin(text.tag, ids).tolist(), value

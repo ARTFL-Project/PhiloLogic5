@@ -82,18 +82,20 @@ class MissingTokenTables(RuntimeError):
 
 
 def _value_mask(db_path, name, values):
-    """Which values of property name (their ids, see word_properties.value_ids) are each of values: as it is, or as a
-    regex it matches whole"""
+    """Which values of property name (their ids, see word_properties.value_ids) are each of values: as it is (P+D, a
+    value of its own, as the index's keys have it), or else as a regex it matches whole"""
     from philologic.runtime.term_expansion import _is_regex_pattern  # (it imports this module)
 
     ids = value_ids(db_path, name)
     mask = np.ones(max(ids.values(), default=-1) + 1, dtype=np.bool_)
     for value in values:
-        if _is_regex_pattern(value):
+        if value in ids:
+            kept = [ids[value]]
+        elif _is_regex_pattern(value):
             match = re.compile(value).fullmatch
             kept = [i for v, i in ids.items() if match(v)]
         else:
-            kept = [ids[value]] if value in ids else []
+            kept = []
         value_mask = np.zeros(len(mask), dtype=np.bool_)
         value_mask[kept] = True
         mask &= value_mask
