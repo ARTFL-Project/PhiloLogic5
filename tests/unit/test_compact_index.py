@@ -11,6 +11,7 @@ from philologic.runtime.hits import (
     hits_of,
     index_hits,
     is_derived,
+    materialized,
     overflow_name,
     rows,
     stored,
@@ -43,7 +44,10 @@ def test_index_hits_of_a_derived_value():
     assert np.array_equal(rows(a_n, division_ids), rows(hits(0, 2, 3), division_ids))
     for k in range(4):
         assert np.array_equal(rows(a_n[k:], division_ids), rows(hits(0, 2, 3)[k:], division_ids))
-    assert np.array_equal(subset(a_n, np.ones(6, bool)).data, hits(0, 2, 3).data)
+    assert np.array_equal(materialized(a_n).data, hits(0, 2, 3).data)
+    kept = subset(a_n, np.array([True, False, False, True, False, False]))  # (a's hits 0 and 3: a:pos:N's 0, 2)
+    assert len(kept) == 2 and kept.data is a_n.data and np.array_equal(materialized(kept).data, hits(0, 3).data)
+    assert np.array_equal(rows(kept, division_ids), rows(hits(0, 3), division_ids))
     assert np.array_equal(index_hits(values.get, "lemma:a:pos:N").data, stored(values["a"]).data)
     assert index_hits(values.get, "nothing") is None
 
@@ -115,4 +119,4 @@ def test_derive_common_values(tmp_path):
         assert derived == {"a:pos:N", "lemma:a:pos:N"}
         for key, value in values.items():
             found = index_hits(value_of, key)
-            assert np.array_equal(subset(found, np.ones(found.n - found.start, bool)).data, value.data), key
+            assert np.array_equal(materialized(found).data, value.data), key

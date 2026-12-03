@@ -40,11 +40,11 @@ from philologic.runtime.hits import (
     hits_of,
     index_hits,
     keys_of,
+    materialized,
     overflow_count,
     overflow_name,
     rows,
     stored_count,
-    subset,
     value_bytes,
 )
 from philologic.utils.processes import process_pool
@@ -303,7 +303,7 @@ def check_derived(index, overflow, overflow_words, candidates):
                 continue
             derived = derived_value(n, word, skips)
             hits = index_hits(lambda k: derived if k == key else value_of(k), key)
-            whole = subset(hits, np.ones(hits.n - hits.start, np.bool_))  # (made into a value of its own)
+            whole = materialized(hits)
             if len(hits) == n and np.array_equal(whole.data, np.frombuffer(value_of(key), dtype=np.uint64)):
                 good.append((c, derived))
     return good

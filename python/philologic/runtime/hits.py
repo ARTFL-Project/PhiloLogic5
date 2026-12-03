@@ -621,9 +621,17 @@ def hits_of(keys, fields):
 
 def subset(hits, keep):
     """The Hits of those of hits where keep (a boolean array over the hits of keys_of(hits)) is True, but those to
-    skip"""
+    skip: those of the same value, the others skipped too (nothing is copied)"""
+    skips = np.flatnonzero(~keep).astype(np.uint32) + np.uint32(hits.start)
     if hits.skips is not None:
-        keep = keep.copy()
+        skips = np.union1d(hits.skips[_skips_before(hits.skips, hits.start) :], skips).astype(np.uint32)
+    return Hits(hits.data, hits.n, hits.start, skips)
+
+
+def materialized(hits):
+    """Hits in a value of their own: theirs, those to skip left out"""
+    keep = np.ones(hits.n - hits.start, dtype=np.bool_)
+    if hits.skips is not None:
         keep[hits.skips[_skips_before(hits.skips, hits.start) :].astype(np.int64) - hits.start] = False
     index = np.flatnonzero(keep).astype(np.uint64) + np.uint64(hits.start)
     return Hits(gather(hits_layout(hits), index), len(index))
