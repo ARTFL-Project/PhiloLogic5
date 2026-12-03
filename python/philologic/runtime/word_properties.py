@@ -180,6 +180,50 @@ def _nb_sentence_index(sent_keys, key):
     return lo
 
 
+def value_counts(db_path, rows, name):
+    """How many hits of hitlist rows (of one word each) are of a word with each value of property name, by its id
+    (see value_ids): the word of their position (column 7, from 1) in their sentence (columns 0-5, a row of the
+    sentence table)"""
+    colloc_dir = os.path.join(db_path, "collocations")
+    sent_keys = np.load(os.path.join(colloc_dir, "sent_keys_native.npy"), mmap_mode="r")
+    sent_offsets = np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r")
+    column = np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r")
+    counts = np.zeros(len(value_ids(db_path, name)), dtype=np.int64)
+    if len(rows) and len(sent_keys):
+        _nb_value_counts(rows, sent_keys, sent_offsets, column, counts)
+    return counts
+
+
+@numba.njit(cache=True, nogil=True)
+def _nb_value_counts(rows, sent_keys, sent_offsets, column, counts):
+    """Count in counts each hit of rows (see value_counts) by the value its word has in column. Each hit's sentence is
+    looked for from the one before's on (galloping): hits are in text order, unless sorted otherwise."""
+    n = np.int64(sent_keys.shape[0])
+    at = np.int64(0)
+    for i in range(rows.shape[0]):
+        if _nb_compare_keys(sent_keys[at], rows[i]) > 0:  # (before the hit before's sentence: from the first)
+            at = 0
+        # The last sentence at most the hit's, in [low, high): sent_keys[low] <= its sentence, unless low is 0
+        low, step = at, np.int64(1)
+        high = low + 1
+        while high < n and _nb_compare_keys(sent_keys[high], rows[i]) <= 0:
+            low = high
+            step *= 2
+            high = low + step
+        high = min(high, n)
+        while high - low > 1:
+            middle = (low + high) // 2
+            if _nb_compare_keys(sent_keys[middle], rows[i]) <= 0:
+                low = middle
+            else:
+                high = middle
+        at = low
+        if _nb_compare_keys(sent_keys[at], rows[i]) == 0:
+            value = np.int64(column[np.int64(sent_offsets[at]) + np.int64(rows[i, 7]) - 1])
+            if value < len(counts):
+                counts[value] += 1
+
+
 @numba.njit(parallel=True, cache=True)
 def _nb_have_values(keys, sent_offsets, columns, targets):
     """Which hits (their keys) are of a word whose value in each column is its target: the word is found in the arrays

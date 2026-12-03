@@ -44,7 +44,7 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
 )
 from philologic.runtime.reports.collocation import _nb_fused_count_filtered, _nb_gather_grouped  # noqa: E402
 from philologic.runtime.term_expansion import _expand_exclude_token, _expand_positive_token  # noqa: E402
-from philologic.runtime.word_properties import hits_with_properties, keys_with_properties  # noqa: E402
+from philologic.runtime.word_properties import hits_with_properties, keys_with_properties, value_counts  # noqa: E402
 from philologic.utils.compact_index import ConversionError, write_token_tables  # noqa: E402
 
 POS = ["N", "V", "A"]
@@ -427,3 +427,16 @@ def test_values_as_they_are_before_regexes(tmp_path):
     for value, ids in (("N+", [1]), ("N.*", [0, 1]), ("N+N", [0])):
         matcher = TermMatcher(text.path, [[("tag", value)]], {"pos", "tag"})
         assert [matcher.matches(w) for w in range(len(text.rows))] == np.isin(text.tag, ids).tolist(), value
+
+
+@pytest.mark.unit
+def test_values_counted_from_hits(tmp_path):
+    """The hits of hitlist rows counted by the value of a property their words have, in text order or not"""
+    rng = np.random.default_rng(11)
+    for trial in range(20):
+        text = Text(rng, tmp_path / f"db{trial}")
+        which = rng.random(len(text.rows)) < 0.5
+        expected = np.bincount(text.tag[which], minlength=len(TAG)).tolist()
+        rows = text.rows[which]
+        assert value_counts(text.path, rows, "tag").tolist() == expected
+        assert value_counts(text.path, rows[rng.permutation(len(rows))], "tag").tolist() == expected
