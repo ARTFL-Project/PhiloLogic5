@@ -526,3 +526,36 @@ class TestAutocompleteOrder:
         entries = [(word.encode(), word.encode()) for word in ("étape", "étoile", "été")]
         path = str(tmp_path / "table.lmdb")
         assert term_expansion._write_prefix_table(iter(entries), path, 1) == 2  # "é" and "ét", not half an "é"
+
+
+@pytest.mark.unit
+def test_regex_of_words_with_a_property(tmp_path):
+    """A regex of words with a property (.*:pos:NOUN) finds the word "lemma" (lemma:pos:NOUN), not the lemmas' keys
+    (lemma:love:pos:NOUN)"""
+    import io
+
+    import lmdb
+    import numpy as np
+
+    data = tmp_path / "data"
+    (data / "frequencies").mkdir(parents=True)
+    (data / "collocations").mkdir()
+    np.save(data / "collocations" / "attr_pos_ids.npy", np.zeros(1, dtype=np.uint32))
+    tables = {
+        "normalized_word_frequencies.lmdb": {"love": b"love", "hate": b"hate", "lemma": b"lemma"},
+        "word_forms.lmdb": {
+            key: b""
+            for key in ("hate:pos:NOUN", "lemma:love", "lemma:love:pos:NOUN", "lemma:pos:NOUN", "love:pos:NOUN")
+        },
+    }
+    for name, values in tables.items():
+        env = lmdb.open(str(data / "frequencies" / name), map_size=1 << 20)
+        with env.begin(write=True) as txn:
+            for key, value in values.items():
+                txn.put(key.encode(), value)
+        env.close()
+    frequency_file = str(data / "frequencies" / "normalized_word_frequencies")
+    split = split_terms(group_terms(parse_query(".*:pos:NOUN")))
+    out = io.StringIO()
+    term_expansion.expand_query_not(split, frequency_file, out, True, True)
+    assert out.getvalue() == "hate:pos:NOUN\nlemma:pos:NOUN\nlove:pos:NOUN\n"

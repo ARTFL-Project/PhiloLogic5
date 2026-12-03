@@ -36,11 +36,11 @@ def _property_names(colloc_dir, mtime):
 
 def split_properties(key, names):
     """The word of an index key (with its lemma: prefix, for a lemma) and the (property, value) pairs it ends with,
-    read from its end as long as their name is one of names"""
+    read from its end as long as their name is one of names, the word left (lemma:pos:NOUN is the word "lemma": a
+    lemma's keys have one part more, lemma:aimer:pos:VERB)"""
     parts = key.split(":")
-    first = 2 if parts[0] == "lemma" and len(parts) > 1 else 1  # the word is never split
     pairs = []
-    while len(parts) - 2 >= first and parts[-2] in names:
+    while len(parts) >= 3 and parts[-2] in names:
         pairs.append((parts[-2], parts[-1]))
         del parts[-2:]
     pairs.reverse()

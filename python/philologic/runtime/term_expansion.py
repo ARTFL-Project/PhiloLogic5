@@ -444,7 +444,7 @@ def _forms_keys(kind: str, token: str, forms_env: lmdb.Environment, names) -> li
     with forms_env.begin(buffers=True) as f_txn:
         keys = _lmdb_scan_keys(f_txn, prefix_bytes, pattern_str)
     if kind == "ATTR":  # a word's: not the lemmas' keys the pattern matches too (l.*:pos:VERB, lemma:love:pos:VERB)
-        keys = [key for key in keys if not key.startswith("lemma:")]
+        keys = [key for key in keys if not key.rsplit(":", 2)[0].startswith("lemma:")]  # (lemma:pos:NOUN: the word)
     return [key + others for key in _lemma_boundary_filter(kind, keys)]
 
 
