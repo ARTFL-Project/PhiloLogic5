@@ -60,7 +60,7 @@ from philologic.runtime.Query import (
     EARLY_FLUSH_HITS,
     _load_word_arrays,
     _partial_merge_first_n,
-    _word_hits,
+    _words_hits,
     get_word_groups,
     merge_order,
     search_word,
@@ -240,7 +240,7 @@ class AttributeForms(_Forms):
 
 
 def _group_items(db_path, txn, word_groups, overflow_words, corpus):
-    """The hits of each word of each group of the .terms file (see Query._word_hits, those with some), and the (name,
+    """The hits of each word of each group of the .terms file (see Query._words_hits, those with some), and the (name,
     value) pairs of each term of word properties alone (see attribute_terms), in their order (with a corpus, the
     words in merge order, as searches have them then, and the terms after them); None if the groups have no such
     term"""
@@ -250,14 +250,13 @@ def _group_items(db_path, txn, word_groups, overflow_words, corpus):
         return None
     group_items = []
     for words, group in zip(word_groups, terms):
+        words_hits = iter(_words_hits(db_path, txn, [w for w, pairs in zip(words, group) if not pairs], overflow_words))
         items = []
-        for word, pairs in zip(words, group):
+        for pairs in group:
             if pairs:
                 items.append(pairs)
-            else:
-                hits = _word_hits(db_path, txn, word, overflow_words)
-                if hits is not None and len(hits) > 0:
-                    items.append(hits)
+            elif (hits := next(words_hits)) is not None:
+                items.append(hits)
         if corpus is not None:
             words_hits = [item for item in items if isinstance(item, Hits)]
             items = merge_order(words_hits) + [item for item in items if not isinstance(item, Hits)]

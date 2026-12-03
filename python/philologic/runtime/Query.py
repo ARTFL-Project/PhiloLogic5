@@ -42,22 +42,32 @@ from philologic.runtime.hits import (
 )
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
-from philologic.runtime.word_properties import hits_with_properties, property_names
+from philologic.runtime.word_properties import hits_with_properties, keys_with_properties, property_names
 from philologic.utils.ligatures import ligatures_as_letters
 
 
 def _load_word_arrays(db_path, txn, words, overflow_words):
-    """Load per-word hit arrays without merging.
+    """The Hits of each of words that has some (see _words_hits), in their order, not merged."""
+    return [hits for hits in _words_hits(db_path, txn, words, overflow_words) if hits is not None]
 
-    Same loading logic as _load_word_group_hits but returns the raw list of
-    arrays so callers can do a partial merge before the full merge.
-    """
-    arrays = []
+
+def _words_hits(db_path, txn, words, overflow_words):
+    """_word_hits of each of words, in their order: those of words with several properties found together (see
+    word_properties.keys_with_properties)"""
+    found, with_colons = [], []
     for word in words:
-        arr = _word_hits(db_path, txn, word, overflow_words)
-        if arr is not None and len(arr) > 0:
-            arrays.append(arr)
-    return arrays
+        if ":" in word:
+            with_colons.append(len(found))
+            found.append(None)
+        else:
+            hits = _stored_hits(db_path, txn, word, overflow_words)
+            found.append(hits if hits is not None and len(hits) > 0 else None)
+    if with_colons:
+        stored = lambda key: _stored_hits(db_path, txn, key, overflow_words)  # noqa: E731
+        for i, hits in zip(with_colons, keys_with_properties(db_path, [words[i] for i in with_colons], stored)):
+            hits = stored(words[i]) if hits is None else hits
+            found[i] = hits if hits is not None and len(hits) > 0 else None
+    return found
 
 
 def _stored_value(db_path, txn, key, overflow_words):

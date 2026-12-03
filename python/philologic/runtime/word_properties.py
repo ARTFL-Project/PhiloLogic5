@@ -61,9 +61,46 @@ def _value_ids(path, mtime):
 def hits_with_properties(db_path, key, stored_hits):
     """The Hits of a key with several properties of the word (see hits.py), or None if key has fewer than two.
     stored_hits(key) is what the index has under a key: its hits, or None."""
+    return keys_with_properties(db_path, [key], stored_hits)[0]
+
+
+def keys_with_properties(db_path, keys, stored_hits):
+    """hits_with_properties of each of keys: the hits of those whose properties to check are the same are checked at
+    once (a regex of a word with several properties, .*:pos:NOUN:tag:NC, has many: a compiled call for each, in
+    parallel, would cost more than its hits)"""
+    names = property_names(db_path)
+    found = [None] * len(keys)
+    checks = {}
+    for i, key in enumerate(keys):
+        plan = _plan(db_path, key, names, stored_hits)
+        if isinstance(plan, tuple):
+            hits, check = plan
+            checks.setdefault(check, []).append((i, hits))
+        else:
+            found[i] = plan
+    if not checks:
+        return found
+    colloc_dir = os.path.join(db_path, "collocations")
+    sent_offsets = np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r")
+    for check, members in checks.items():
+        columns = tuple(np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r") for name, _ in check)
+        targets = np.array([value_id for _, value_id in check], dtype=np.uint32)
+        member_keys = [keys_of(hits) for _, hits in members]
+        all_keys = member_keys[0] if len(member_keys) == 1 else np.concatenate(member_keys)
+        keep = _nb_have_values(all_keys, sent_offsets, columns, targets)
+        at = 0
+        for (i, hits), its_keys in zip(members, member_keys):
+            found[i] = subset(hits, keep[at : at + len(its_keys)])
+            at += len(its_keys)
+    return found
+
+
+def _plan(db_path, key, names, stored_hits):
+    """What hits_with_properties finds of a key: None, its Hits, or the Hits of its key with the one property that
+    has the fewest, and the (name, value id) pairs of the others, which its words must have (see _nb_have_values)"""
     if key.count(":") < 4:  # word:name:value:name:value at least
         return None
-    word, pairs = split_properties(key, property_names(db_path))
+    word, pairs = split_properties(key, names)
     if len(pairs) < 2:
         return None
     values = {}
@@ -79,22 +116,14 @@ def hits_with_properties(db_path, key, stored_hits):
     _, kept, hits = min(keys, key=lambda k: k[0])
     if len(keys) == 1:
         return hits
-    colloc_dir = os.path.join(db_path, "collocations")
-    columns, targets = [], []
+    check = []
     for name, value in values.items():
         if name != kept:
             value_id = value_ids(db_path, name).get(value)
             if value_id is None:
                 return no_hits()
-            columns.append(np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r"))
-            targets.append(value_id)
-    keep = _nb_have_values(
-        keys_of(hits),
-        np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r"),
-        tuple(columns),
-        np.array(targets, dtype=np.uint32),
-    )
-    return subset(hits, keep)
+            check.append((name, value_id))
+    return hits, tuple(check)
 
 
 def property_masks(db_path, properties):

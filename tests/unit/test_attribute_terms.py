@@ -24,7 +24,7 @@ from philologic.runtime.attribute_terms import (  # noqa: E402
     hit_rows,
     intersect,
 )
-from philologic.runtime.hits import compact, division_tables, doc_starts, hits_of, value_bytes  # noqa: E402
+from philologic.runtime.hits import compact, division_tables, doc_starts, hits_of, rows, value_bytes  # noqa: E402
 from philologic.runtime.multi_word_search import (  # noqa: E402
     AttributeForms,
     _Forms,
@@ -37,6 +37,7 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
     _two_groups_docs,
 )
 from philologic.runtime.term_expansion import _expand_exclude_token, _expand_positive_token  # noqa: E402
+from philologic.runtime.word_properties import hits_with_properties, keys_with_properties  # noqa: E402
 from philologic.utils.compact_index import ConversionError, write_token_tables  # noqa: E402
 
 POS = ["N", "V", "A"]
@@ -278,3 +279,29 @@ def test_searches_with_terms_of_properties(n_groups, tmp_path, monkeypatch):
             _search_docs(out, _one_group_docs, _Forms(stored, text.small), None, 9)
             assert np.concatenate(made).tobytes() == out.getvalue()
     assert compared > 100
+
+
+@pytest.mark.unit
+def test_words_with_several_properties_at_once(tmp_path):
+    """The hits of words with several properties found together are those found one by one, and those of the words
+    with them"""
+    rng = np.random.default_rng(3)
+    text = Text(rng, tmp_path / "db")
+    stored = {}
+    for f in range(text.forms.max() + 1):
+        for name, vocab in (("pos", POS), ("tag", TAG)):
+            for value in vocab:
+                which = (text.forms == f) & text.of([(name, value)])
+                if which.any():
+                    stored[f"w{f}:{name}:{value}"] = text.hits(which)
+    keys = [f"w{f}:pos:{p}:tag:{t}" for f in range(text.forms.max() + 1) for p in POS for t in TAG] + ["w0", "w1:pos:N"]
+    together = keys_with_properties(text.path, keys, stored.get)
+    for key, hits in zip(keys, together):
+        alone = hits_with_properties(text.path, key, stored.get)
+        if key.count(":") < 4:
+            assert hits is None and alone is None
+            continue
+        f, (p, t) = int(key.split(":")[0][1:]), key.split(":")[2::2]
+        expected = rows(text.hits((text.forms == f) & text.of([("pos", p), ("tag", t)])), text.division_ids)
+        assert np.array_equal(rows(hits, text.division_ids), expected), key
+        assert np.array_equal(rows(alone, text.division_ids), expected), key
