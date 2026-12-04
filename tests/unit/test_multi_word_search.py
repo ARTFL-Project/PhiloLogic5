@@ -18,10 +18,12 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 from philologic.runtime import multi_word_search  # noqa: E402
 from philologic.runtime.Query import _partial_merge_first_n  # noqa: E402
 from philologic.runtime.multi_word_search import (  # noqa: E402
+    _corpus_arrays,
     _Forms,
     _common_sentence_hits,
     _cooc_match_doc_two_groups,
     _groups_overlap,
+    _in_corpus,
     _n_groups_docs,
     _no_hits,
     _no_sentences,
@@ -284,6 +286,30 @@ def test_forms_of_a_word_in_order():
             if corpus is not None:
                 expected = expected[np.isin(expected[:, 0], docs)]
             assert np.array_equal(found, expected)
+
+
+@pytest.mark.unit
+def test_hits_in_a_corpus():
+    """The hits of a document within the objects of a corpus (of any depth, nested, of other documents too): those with
+    the first d ids of an object of depth d, in order"""
+    rng = np.random.default_rng(7)
+    for _ in range(500):
+        n = int(rng.integers(0, 60))
+        hits = np.zeros((n, 9), np.uint32)
+        hits[:, 0] = 2
+        hits[:, 1:7] = rng.integers(0, 4, (n, 6))  # (ids, then the page)
+        hits[:, 8] = rng.integers(0, 1000, n)
+        hits = hits[np.lexsort(hits[:, ::-1].T)]  # in text order
+        objects = np.zeros((int(rng.integers(1, 30)), 7), np.uint32)
+        objects[:, 0] = rng.integers(1, 4, len(objects))
+        for row in objects:
+            depth = int(rng.integers(1, 8))
+            row[1:depth] = rng.integers(1, 4, depth - 1)
+        corpus = np.unique(objects, axis=0)  # (as a metadata corpus has them: in order)
+        depths = np.argmax(np.pad(corpus, ((0, 0), (0, 1))) == 0, axis=1)
+        within = [any(d > 1 and (hit[:d] == row[:d]).all() for row, d in zip(corpus, depths)) for hit in hits]
+        _, _, rows, depth_starts = _corpus_arrays(corpus)
+        assert np.array_equal(_in_corpus(hits, rows, depth_starts), hits[np.array(within, dtype=bool)])
 
 
 @pytest.mark.unit
