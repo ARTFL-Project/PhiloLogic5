@@ -65,7 +65,7 @@ def search_rows(sentences, groups, ordered, max_distance=0, exact=False):
         if data is None:
             return np.empty((0, 7 + 2 * len(groups)), dtype=np.uint32)
         rows = _process_n_groups([d[0] for d in data], [d[1] for d in data], ordered, list(range(len(groups))),
-                                 max_distance, exact, len(groups), dedup)
+                                 max_distance, exact, len(groups), None, 0, dedup)
     return _in_text_order(rows)
 
 
@@ -79,7 +79,7 @@ def search(sentences, groups, ordered, max_distance=0, exact=False):
         if data is None:
             return []
         rows = _process_n_groups([d[0] for d in data], [d[1] for d in data], ordered, list(range(len(groups))),
-                                 max_distance, exact, len(groups), dedup)
+                                 max_distance, exact, len(groups), None, 0, dedup)
     return positions(rows, len(groups))
 
 

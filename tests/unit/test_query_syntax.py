@@ -15,6 +15,7 @@ from philologic.runtime.Query import (
     check_method,
     check_parentheses,
     check_phrases,
+    phrase_lengths,
     query_parse,
     resolve_method,
     split_terms,
@@ -242,6 +243,27 @@ class TestCustomQueryPatterns:
 
 
 @pytest.mark.unit
+class TestPhraseLengths:
+    """The number of groups each term of a query is split into: more than one for a quoted phrase."""
+
+    @pytest.mark.parametrize("q, lengths", [
+        ("hamlet", [1]),
+        ("to be", [1, 1]),
+        ('"to be"', [2]),
+        ('"to be or not" question', [4, 1]),
+        ('"to be" | "not"', [1]),
+        ('"to"', [1]),
+        ("lemma:be \"or not\"", [1, 2]),
+        ('"to  be"', [2]),
+        ('"to be', [2]),
+    ])
+    def test_phrase_lengths(self, q, lengths):
+        grouped = group_terms(parse_query(q))
+        assert phrase_lengths(grouped) == lengths
+        assert sum(lengths) == len(split_terms(grouped))
+
+
+@pytest.mark.unit
 class TestPhrasesAlone:
     """A quoted phrase is searched as the words of several groups, so it can only be a group of its own."""
 
@@ -408,6 +430,23 @@ class TestSearchChecks:
     )
     def test_distance_fits(self, query, method, distance):
         check_method(split_terms(group_terms(parse_query(query))), method, distance)
+
+    @pytest.mark.parametrize(
+        "query, method, distance, fits",
+        [
+            ('"la liberté" de conscience', "proxy_unordered", "2", True),  # a phrase is one term: 3 terms span 2
+            ('"la liberté" de conscience', "proxy_unordered", "1", False),
+            ('"la liberté de conscience"', "proxy_unordered", "1", True),  # one phrase: searched as the phrase
+            ('"la liberté de conscience"', "exact_cooc_ordered", "5", True),
+        ],
+    )
+    def test_distance_of_phrases(self, query, method, distance, fits):
+        grouped = group_terms(parse_query(query))
+        if fits:
+            check_method(split_terms(grouped), method, distance, phrase_lengths(grouped))
+        else:
+            with pytest.raises(BadRequest, match=r"3 terms \(a quoted phrase is one\) can't fit within 1 word:"):
+                check_method(split_terms(grouped), method, distance, phrase_lengths(grouped))
 
     def test_huge_distance(self):
         assert resolve_method("roi reine", "proxy", "99999999999999999999", "no") == ("proxy_unordered", str(MAX_DISTANCE))

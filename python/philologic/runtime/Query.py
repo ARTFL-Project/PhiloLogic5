@@ -429,8 +429,9 @@ def rewrite_terms_file(db, qs, filename):
 
 
 def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index,
-                method, method_arg, overflow_words, object_level, corpus, lock):
-    """Run search in a background thread. Always finishes the hitlist: as failed if the search raises."""
+                method, method_arg, overflow_words, object_level, corpus, lock, phrases=None):
+    """Run search in a background thread. Always finishes the hitlist: as failed if the search raises. phrases are
+    the number of groups of split each term of the query is (see phrase_lengths)."""
     # Lazy imports to avoid circular dependency with multi_word_search
     from philologic.runtime.multi_word_search import (
         search_phrase, search_within_word_span, search_within_text_object,
@@ -439,27 +440,45 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
     try:
         write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index)
 
-        # The span of a match, from its first word to its last: no distance means side by side, which for n groups
-        # is n - 1 (check_method refuses distances below that)
-        span = int(method_arg) if method_arg and int(method_arg) > 0 else max(len(split) - 1, 1)
+        if phrases is not None and len(phrases) == 1 and method not in ("single_term", "phrase_ordered"):
+            # The query is one phrase, a unit for the other searches: whatever they ask of it, it is the phrase
+            method = "phrase_ordered"
+        # The span of a match, from its first term to its last: no distance means side by side, which for n terms
+        # is n - 1 (check_method refuses distances below that). A phrase is one term.
+        n_terms = len(phrases) if phrases is not None else len(split)
+        span = int(method_arg) if method_arg and int(method_arg) > 0 else max(n_terms - 1, 1)
         if method == "single_term":
             search_word(db_path, filename, overflow_words, corpus=corpus)
         elif method == "phrase_ordered":
             search_phrase(db_path, filename, overflow_words, corpus=corpus)
         elif method == "phrase_unordered":
-            search_within_word_span(db_path, filename, overflow_words, span, False, False, corpus=corpus)
+            search_within_word_span(
+                db_path, filename, overflow_words, span, False, False, corpus=corpus, phrases=phrases
+            )
         elif method == "proxy_ordered":
-            search_within_word_span(db_path, filename, overflow_words, span, True, False, corpus=corpus)
+            search_within_word_span(
+                db_path, filename, overflow_words, span, True, False, corpus=corpus, phrases=phrases
+            )
         elif method == "proxy_unordered":
-            search_within_word_span(db_path, filename, overflow_words, span, False, False, corpus=corpus)
+            search_within_word_span(
+                db_path, filename, overflow_words, span, False, False, corpus=corpus, phrases=phrases
+            )
         elif method == "exact_cooc_ordered":
-            search_within_word_span(db_path, filename, overflow_words, span, True, True, corpus=corpus)
+            search_within_word_span(
+                db_path, filename, overflow_words, span, True, True, corpus=corpus, phrases=phrases
+            )
         elif method == "exact_cooc_unordered":
-            search_within_word_span(db_path, filename, overflow_words, span, False, True, corpus=corpus)
+            search_within_word_span(
+                db_path, filename, overflow_words, span, False, True, corpus=corpus, phrases=phrases
+            )
         elif method == "sentence_ordered":
-            search_within_text_object(db_path, filename, overflow_words, object_level, True, corpus=corpus)
+            search_within_text_object(
+                db_path, filename, overflow_words, object_level, True, corpus=corpus, phrases=phrases
+            )
         elif method == "sentence_unordered":
-            search_within_text_object(db_path, filename, overflow_words, object_level, False, corpus=corpus)
+            search_within_text_object(
+                db_path, filename, overflow_words, object_level, False, corpus=corpus, phrases=phrases
+            )
     except BaseException:
         # What it holds is not the result: don't let it pass for one, and have the next request search again
         HitList.fail_hitlist(filename, lock)
@@ -479,7 +498,7 @@ def start_search(db, terms, filename, lock=None, corpus=None, method=None, metho
         args=(
             db.path, filename, split, frequency_file,
             db.locals.ascii_conversion, db.locals["lowercase_index"],
-            method, method_arg, db.locals.overflow_words, object_level, corpus, lock,
+            method, method_arg, db.locals.overflow_words, object_level, corpus, lock, phrase_lengths(grouped),
         ),
         daemon=True,
     )
@@ -545,11 +564,13 @@ def get_expanded_query(hitlist):
     return query
 
 
-def check_method(split, method, method_arg):
+def check_method(split, method, method_arg, phrases=None):
     """Raise BadRequest for a search of several groups by an unknown method, which found nothing, with a negative
     distance, which had no limit, or with a distance its groups can't fit in. A distance is the span of a match, from
     its first word to its last: n groups side by side already span n - 1, so "within 2" found nothing for 4 words,
-    while "within 1" was quietly taken as 3. (One group is searched by single_term whatever the method.)"""
+    while "within 1" was quietly taken as 3. (One group is searched by single_term whatever the method.) phrases are
+    the number of groups of each term (see phrase_lengths): a phrase is one term, one word of the span, and a query of
+    one phrase is searched as the phrase whatever the distance."""
     if len(split) < 2 or not method:
         return
     if method not in SEARCH_METHODS:
@@ -560,11 +581,13 @@ def check_method(split, method, method_arg):
         distance = 0
     if distance < 0:
         raise BadRequest(f"The number of words a search spans can't be negative: {method_arg}")
-    words, least = len(split), len(split) - 1
+    terms = len(phrases) if phrases is not None else len(split)
+    least = terms - 1
     if method.startswith(("proxy", "exact_cooc")) and 0 < distance < least:
         how = "span exactly" if method.startswith("exact_cooc") else "fit within"
+        what = f"{terms} words" if terms == len(split) else f"{terms} terms (a quoted phrase is one)"
         raise BadRequest(
-            f"{words} words can't {how} {distance} word{'s' if distance > 1 else ''}: side by side, the last is "
+            f"{what} can't {how} {distance} word{'s' if distance > 1 else ''}: side by side, the last is "
             f"already {least} words after the first. Use {least} or more, or no distance to search them side by side"
         )
 
@@ -637,6 +660,20 @@ def split_terms(grouped):
         else:
             split.append(group)
     return split
+
+
+def phrase_lengths(grouped):
+    """The number of groups each term of grouped is split into by split_terms, in order: more than one for a quoted
+    phrase, whose words searches of terms in a sentence or within n words keep together, in order, as one term. Within
+    n words of a phrase is within n words of its first or last word."""
+    lengths = []
+    for group in grouped:
+        kind, token = group[0]
+        if len(group) == 1 and kind == "QUOTE" and len(quoted_text(token).split()) > 1:  # as split_terms splits it
+            lengths.append(len(quoted_text(token).split()))
+        else:
+            lengths.append(1)
+    return lengths
 
 
 # Typographic apostrophes and hyphens as their ASCII twins, which the index's normalization (unidecode, with
