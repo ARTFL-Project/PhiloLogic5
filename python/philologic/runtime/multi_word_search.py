@@ -19,6 +19,7 @@ from numba import types
 from numba.core import cgutils
 from numba.extending import intrinsic
 
+from philologic.runtime.HitList import HitlistWriter, hitlist_writer
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.Query import EARLY_FLUSH_HITS, _load_word_arrays, get_word_groups, merge_order, search_word
 
@@ -225,11 +226,13 @@ def _search_docs_in_order(output_file, kernel, forms, corpus, out_cols, args, pe
 def _write_rest_in_order(output_file, kernel, forms, corpus, out_cols, args, pending, docs, head, out):
     """Write the hits of docs (ids, in their order) in that order (see _search_docs_in_order): searched in the order
     of their ids, a batch at a time (out) into a temporary file next to output_file's, then copied from it document
-    after document, each after the hits of head in it."""
+    after document, each after the hits of head in it. The temporary file holds as many as output_file may (see
+    HitlistWriter)."""
     forms.restart()
     corpus_arrays = _window_corpus(np.sort(docs), corpus)
     name = getattr(output_file, "name", None)
     with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) else None) as found:
+        found_writer = HitlistWriter(found, getattr(output_file, "limit", None), 4 * out_cols)
         doc_ids, doc_ends, rows = [], [], 0  # the documents found, in order, and where their hits end
         while True:
             out, n, done, *pending = kernel(
@@ -237,7 +240,7 @@ def _write_rest_in_order(output_file, kernel, forms, corpus, out_cols, args, pen
                 forms.rare, *corpus_arrays, out, max(1, len(out) // 2), *args, *pending
             )
             if n:
-                found.write(out[:n])
+                found_writer.write(out[:n])
                 col = out[:n, 0]
                 ends = np.append(np.flatnonzero(col[1:] != col[:-1]) + 1, n)
                 doc_ids.append(col[np.append(0, ends[:-1])].astype(np.int64))
@@ -258,15 +261,19 @@ def _write_rest_in_order(output_file, kernel, forms, corpus, out_cols, args, pen
         mapped = mmap.mmap(found.fileno(), 0, access=mmap.ACCESS_READ) if rows else None
         data = memoryview(mapped) if rows else None
         row_bytes = 4 * out_cols
-        for k in np.flatnonzero(has_hits | (head_high > head_low)).tolist():
-            if head_high[k] > head_low[k]:
-                _write_hits(output_file, head[head_low[k] : head_high[k]])
-            if has_hits[k]:
-                i = index[k]
-                output_file.write(data[doc_starts[i] * row_bytes : doc_ends[i] * row_bytes])
-        if mapped is not None:
-            data.release()
-            mapped.close()
+        try:
+            for k in np.flatnonzero(has_hits | (head_high > head_low)).tolist():
+                if head_high[k] > head_low[k]:
+                    _write_hits(output_file, head[head_low[k] : head_high[k]])
+                if has_hits[k]:
+                    i = index[k]
+                    # (let go of at once, even if writing raises: mapped can't be closed while a part of it is held)
+                    with data[doc_starts[i] * row_bytes : doc_ends[i] * row_bytes] as part:
+                        output_file.write(part)
+        finally:
+            if mapped is not None:
+                data.release()
+                mapped.close()
 
 
 def _window_corpus(window, corpus):
@@ -1648,7 +1655,7 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_or
             return
         if corpus is not None:  # (those of the forms of a group at the same byte offset in the order they were merged)
             group_arrays = [merge_order(arrays) for arrays in group_arrays]
-        with open(hitlist_filename, "wb") as output_file:
+        with hitlist_writer(hitlist_filename, hit_bytes=4 * (9 + 2 * (len(word_groups) - 1))) as output_file:
             _search_docs(
                 output_file, _phrase_docs, _Forms(group_arrays), corpus, 9 + 2 * (len(word_groups) - 1),
                 doc_order=doc_order
@@ -1656,12 +1663,13 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_or
 
 
 def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, corpus=None, level=None,
-                         max_distance=0, exact_distance=False, phrases=None, doc_order=None):
+                         max_distance=0, exact_distance=False, phrases=None, doc_order=None, limit=None):
     """Search for a word of each group of the query in a text object (level: the sentence, or the paragraph), in query
     order with cooc_order, and with max_distance, whose span, from the first word to the last, is at most max_distance
     words (with exact_distance, exactly). n groups side by side span n - 1. phrases are the number of word groups of
     each term of the query (see Query.phrase_lengths), if any is a phrase: a phrase is one term, one word of the
-    span. The documents in doc_order if any (see _search_docs_in_order)."""
+    span. The documents in doc_order if any (see _search_docs_in_order). The hits take limit bytes at most, if not
+    None: past it, the search stops, raising TooManyResults (see HitlistWriter)."""
     word_groups = get_word_groups(f"{hitlist_filename}.terms")
     cooc_slice = 6 if level in (None, "sent") else 5
     n_groups = len(word_groups)
@@ -1679,7 +1687,7 @@ def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, 
     # Keep transaction open for the entire processing to use zero-copy views
     with lmdb_env(f"{db_path}/words.lmdb") as env, env.begin(buffers=True) as txn:
         group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
-        with open(hitlist_filename, "wb") as output_file:
+        with hitlist_writer(hitlist_filename, limit, 4 * (9 + 2 * (n_groups - 1))) as output_file:
             if not all(group_arrays):
                 return
             if n_groups == 2 and not phrase_words:

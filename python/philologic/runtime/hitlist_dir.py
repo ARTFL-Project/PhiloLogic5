@@ -8,6 +8,9 @@ directory.
 
 Some of those caches are named after the query alone, not the database, so each database needs its own directory:
 databases with the same name (under different database roots) must not share a hitlist_dir.
+
+The hits of a co-occurrence search may take cooccurrence_hitlist_limit bytes at most, set in the global config (None
+for no limit), else DEFAULT_COOCCURRENCE_LIMIT: past it the search stops (see HitList.HitlistWriter).
 """
 
 import os
@@ -18,14 +21,26 @@ from philologic.Config import DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER, Config
 from philologic.utils import load_module
 
 DEFAULT_ROOT = "/Library/Caches/philologic5/hitlists" if sys.platform == "darwin" else "/var/cache/philologic5/hitlists"
+DEFAULT_COOCCURRENCE_LIMIT = 10 * 10**9
+
+
+def _global_setting(name, default):
+    """The value of name in the global config, or default if it has none."""
+    config_path = os.environ.get("PHILOLOGIC_CONFIG", "/etc/philologic/philologic5.cfg")
+    return getattr(load_module("philologic5", config_path), name, default) if os.path.isfile(config_path) else default
 
 
 @cache
 def global_hitlist_root():
     """The hitlist_dir set in the global config, or DEFAULT_ROOT."""
-    config_path = os.environ.get("PHILOLOGIC_CONFIG", "/etc/philologic/philologic5.cfg")
-    root = getattr(load_module("philologic5", config_path), "hitlist_dir", None) if os.path.isfile(config_path) else None
-    return os.path.abspath(root or DEFAULT_ROOT)
+    return os.path.abspath(_global_setting("hitlist_dir", None) or DEFAULT_ROOT)
+
+
+@cache
+def cooccurrence_hitlist_limit():
+    """The most bytes the hits of a co-occurrence search may take: the cooccurrence_hitlist_limit of the global config
+    (None for no limit), or DEFAULT_COOCCURRENCE_LIMIT."""
+    return _global_setting("cooccurrence_hitlist_limit", DEFAULT_COOCCURRENCE_LIMIT)
 
 
 def get_hitlist_dir(data_path, db_locals=None, create=True):
