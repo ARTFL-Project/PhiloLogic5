@@ -15,16 +15,21 @@ from numba.typed import List
 REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
-from philologic.runtime.multi_word_search import (
+from philologic.runtime import multi_word_search  # noqa: E402
+from philologic.runtime.multi_word_search import (  # noqa: E402
     _Forms,
     _common_sentence_hits,
     _cooc_match_doc_two_groups,
     _groups_overlap,
+    _n_groups_docs,
+    _no_hits,
+    _no_sentences,
     _one_group_docs,
     _process_n_groups_numba,
     _process_n_groups_within,
     _search_docs,
     _text_order,
+    _two_groups_docs,
 )
 
 
@@ -33,7 +38,11 @@ def match_n_groups(hits, ordered, max_distance, exact, dedup):
     order)."""
     common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
     kernel = _process_n_groups_within if max_distance else _process_n_groups_numba
-    return kernel(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None, 0, dedup)
+    return kernel(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None, 0, dedup, 0,
+                  ALL)[0]
+
+
+ALL = 1 << 62  # room for all the hits of a document
 
 
 def make_hits(sentences, words):
@@ -72,7 +81,7 @@ def search_rows(sentences, groups, ordered, max_distance=0, exact=False):
     dedup = not ordered and _groups_overlap(groups)
     hits = [make_hits(sentences, set(g)) for g in groups]
     if len(groups) == 2:
-        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
+        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup, 0, ALL)[0]
     else:
         rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
     return _text_order(rows, 6)
@@ -82,7 +91,7 @@ def search(sentences, groups, ordered, max_distance=0, exact=False):
     dedup = not ordered and _groups_overlap(groups)
     hits = [make_hits(sentences, set(g)) for g in groups]
     if len(groups) == 2:
-        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
+        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup, 0, ALL)[0]
     else:
         rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
     return positions(rows, len(groups))
@@ -236,8 +245,8 @@ class TestWithinDistance:
                 phrase_next[0] = True
                 phrase_words = 1
             args = (common, sizes, offsets, n_groups, n_sentences, ordered, distance, exact, phrase_next, phrase_words,
-                    dedup)
-            assert np.array_equal(_process_n_groups_within(*args), _process_n_groups_numba(*args)), trial
+                    dedup, 0, ALL)
+            assert np.array_equal(_process_n_groups_within(*args)[0], _process_n_groups_numba(*args)[0]), trial
 
     def test_long_sentence(self):
         """One sentence of 300 times "a b c d": 300^4 = 8.1e9 combinations of all (the room for them was 486 GB), and
@@ -274,3 +283,120 @@ def test_forms_of_a_word_in_order():
             if corpus is not None:
                 expected = expected[np.isin(expected[:, 0], docs)]
             assert np.array_equal(found, expected)
+
+
+def in_parts(kernel, room, *args):
+    """The hits kernel (a matcher of a document's hits) makes a part at a time, each of about room hits"""
+    parts, start = [], 0
+    while start >= 0:
+        hits, start = kernel(*args, start, room)
+        parts.append(hits)
+    return np.concatenate(parts)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_groups", [2, 3, 4])
+def test_a_document_in_parts(n_groups):
+    """The hits of a document made a part at a time (text objects that fill the room left in a batch, see
+    _two_groups_docs) are those made at once"""
+    rng = np.random.default_rng(10 + n_groups)
+    for trial in range(100):
+        hits, groups = random_groups(rng, n_groups, int(rng.integers(1, 4)), int(rng.integers(3, 25)), 8)
+        if any(len(h) == 0 for h in hits):
+            continue
+        ordered = bool(rng.integers(0, 2))
+        dedup = not ordered and _groups_overlap([list(g) for g in groups])
+        distance = int(rng.integers(0, 2)) * int(rng.integers(n_groups - 1, n_groups + 6))
+        exact = bool(distance and rng.integers(0, 2))
+        if n_groups == 2:
+            args = (_cooc_match_doc_two_groups, hits[0], hits[1], 6, ordered, distance, exact, dedup)
+        else:
+            common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+            kernel = _process_n_groups_within if distance else _process_n_groups_numba
+            args = (kernel, common, sizes, offsets, n_groups, n_sentences, ordered, distance, exact, None, 0, dedup)
+        whole = args[0](*args[1:], 0, ALL)[0]
+        for room in (0, 1, 2, 7, 50):
+            assert np.array_equal(in_parts(args[0], room, *args[1:]), whole), (trial, room)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_groups", [2, 3])
+def test_searches_in_small_batches(n_groups, monkeypatch):
+    """Searches write the same hits whatever the size of their batches, documents made a part at a time included"""
+    rng = np.random.default_rng(20 + n_groups)
+    searched = 0
+    for trial in range(40):
+        group_arrays = [[] for _ in range(n_groups)]
+        for doc in range(1, int(rng.integers(2, 6))):
+            hits, _ = random_groups(rng, n_groups, int(rng.integers(1, 5)), int(rng.integers(3, 20)), 6)
+            for g in range(n_groups):
+                hits[g][:, 0] = doc
+                group_arrays[g].append(hits[g])
+        group_arrays = [[np.concatenate(arrays)] for arrays in group_arrays]
+        if any(len(arrays[0]) == 0 for arrays in group_arrays):
+            continue
+        out_cols = 9 + 2 * (n_groups - 1)
+        found = []
+        for call_bytes in (8 << 20, 4 * out_cols, 3 * 4 * out_cols):
+            monkeypatch.setattr(multi_word_search, "_CALL_BYTES", call_bytes)
+            out = io.BytesIO()
+            if n_groups == 2:
+                _search_docs(out, _two_groups_docs, _Forms(group_arrays), None, out_cols, 6, False, 0, False, True,
+                             pending=_no_hits(2))
+            else:
+                _search_docs(out, _n_groups_docs, _Forms(group_arrays), None, out_cols, 6, False, 0, False, None, 0,
+                             True, pending=_no_sentences(n_groups))
+            found.append(out.getvalue())
+        assert found[1] == found[0] and found[2] == found[0], trial
+        searched += bool(found[0])
+    assert searched > 10
+
+
+def rank_sorted(found, out_cols, docs):
+    """The hits found (bytes) stably sorted by the rank of their document in docs, those of others after, by id"""
+    hits = np.frombuffer(found, np.uint32).reshape(-1, out_cols)
+    rank = {int(d): r for r, d in enumerate(docs)}
+    keys = [rank.get(int(d), len(docs) + int(d)) for d in hits[:, 0]]
+    return hits[np.argsort(keys, kind="stable")].tobytes()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_groups", [1, 2, 3])
+def test_searches_in_an_order_of_documents(n_groups, monkeypatch):
+    """Searches in an order of documents (_search_docs_in_order) write the hits of each document as without it, the
+    documents in that order, those not in it last: whatever the size of the batches, the words of the documents
+    (none, some 0), and the documents left out of the order"""
+    rng = np.random.default_rng(30 + n_groups)
+    searched = 0
+    for trial in range(40):
+        n_docs = int(rng.integers(2, 12))
+        group_arrays = [[] for _ in range(n_groups)]
+        for doc in range(1, n_docs + 1):
+            hits, _ = random_groups(rng, n_groups, int(rng.integers(1, 4)), int(rng.integers(3, 16)), 5)
+            for g in range(n_groups):
+                hits[g][:, 0] = doc
+                group_arrays[g].append(hits[g])
+        group_arrays = [[np.concatenate(arrays)] for arrays in group_arrays]
+        if any(len(arrays[0]) == 0 for arrays in group_arrays):
+            continue
+        out_cols = 9 + 2 * (n_groups - 1)
+        if n_groups == 1:
+            kernel, args, pending = _one_group_docs, (), ()
+        elif n_groups == 2:
+            kernel, args, pending = _two_groups_docs, (6, False, 0, False, True), _no_hits(2)
+        else:
+            kernel, args, pending = _n_groups_docs, (6, False, 0, False, None, 0, True), _no_sentences(n_groups)
+        out = io.BytesIO()
+        _search_docs(out, kernel, _Forms(group_arrays), None, out_cols, *args, pending=pending)
+        unsorted = out.getvalue()
+        docs = rng.permutation(np.arange(1, n_docs + 1)).astype(np.uint32)[: int(rng.integers(1, n_docs + 1))]
+        counts = [None, rng.integers(0, 3, len(docs)).astype(np.int64), np.zeros(len(docs), np.int64)]
+        for word_counts in counts:
+            for call_bytes in (8 << 20, 4 * out_cols, 5 * 4 * out_cols):
+                monkeypatch.setattr(multi_word_search, "_CALL_BYTES", call_bytes)
+                out = io.BytesIO()
+                _search_docs(out, kernel, _Forms(group_arrays), None, out_cols, *args, pending=pending,
+                             doc_order=(docs, word_counts))
+                assert out.getvalue() == rank_sorted(unsorted, out_cols, docs), (trial, call_bytes)
+        searched += bool(unsorted)
+    assert searched > 10

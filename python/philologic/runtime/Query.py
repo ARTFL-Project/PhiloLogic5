@@ -183,46 +183,69 @@ EARLY_FLUSH_HITS = 100  # hits a search writes out at once, enough for a first p
 _EARLY_FLUSH_BYTES = EARLY_FLUSH_HITS * 9 * 4
 
 
-def _write_with_early_flush(output_file, data):
-    """Write data with an early flush so the HitList reader can see the first page immediately."""
+def _write_with_early_flush(output_file, data, hitlist_filename=None):
+    """Write data with an early flush so the HitList reader can see the first page immediately; then, with
+    hitlist_filename, the number of hits data has (see write_total)."""
     mv = memoryview(data)
     output_file.write(mv[:_EARLY_FLUSH_BYTES])
     output_file.flush()
+    if hitlist_filename is not None:
+        write_total(hitlist_filename, len(mv) // (9 * 4))
     if len(mv) > _EARLY_FLUSH_BYTES:
         output_file.write(mv[_EARLY_FLUSH_BYTES:])
 
 
-def search_word(db_path, hitlist_filename, overflow_words, corpus=None):
+def write_total(hitlist_filename, total):
+    """Tell readers the number of hits a search will have written once done, as soon as it knows it (see
+    HitList.total): in the .total file of its hitlist, written whole under a temporary name."""
+    tmp = f"{hitlist_filename}.total.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp, "w", encoding="utf8") as total_file:
+        total_file.write(str(total))
+    os.replace(tmp, f"{hitlist_filename}.total")
+
+
+def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None):
     """Search for a single word: the words of the .terms file, the forms of the term (as the index has them, each in
     index order). The hits of one form are written as the index has them; those of several, or only those in the
-    metadata corpus, document after document, by byte offset in each (see merge_order for those at the same one)."""
+    metadata corpus, document after document, by byte offset in each (see merge_order for those at the same one).
+    Without a corpus, all the hits of its forms: their number is known at once (see write_total). The documents in
+    doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as without it."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
     with lmdb_env(f"{db_path}/words.lmdb") as env:
         with env.begin(buffers=True) as txn, open(hitlist_filename, "wb") as output_file:
-            if len(words) == 1 and corpus is None:
+            if len(words) == 1 and corpus is None and doc_order is None:
                 word = words[0]
                 if word not in overflow_words:
-                    buffer = txn.get(word.encode("utf8"))
-                    if buffer is not None:
-                        _write_with_early_flush(output_file, buffer)
+                    data = txn.get(word.encode("utf8")) or b""
                 else:
-                    _write_with_early_flush(output_file, _overflow_file(db_path, word))
+                    data = _overflow_file(db_path, word)
+                _write_with_early_flush(output_file, data, hitlist_filename)
                 return
             arrays = _load_word_arrays(db_path, txn, words, overflow_words)
             if not arrays:
+                if corpus is None:
+                    write_total(hitlist_filename, 0)
                 return
             from philologic.runtime.multi_word_search import search_forms  # (it imports this module)
 
+            head = None
             if corpus is None:
-                # the first hits at once (those of the forms in their order first at the same byte offset)
-                first, rest = _partial_merge_first_n(arrays, EARLY_FLUSH_HITS)
-                output_file.write(first.tobytes())
-                output_file.flush()
+                total = sum(len(hits) for hits in arrays)
+                if len(words) > 1:
+                    # the first hits at once (those of the forms in their order first at the same byte offset)
+                    head, rest = _partial_merge_first_n(arrays, EARLY_FLUSH_HITS)
+                    arrays = [hits for hits in rest if len(hits) > 0]
+                if doc_order is None:
+                    output_file.write(head.tobytes())
+                    output_file.flush()
+                    head = None
+                write_total(hitlist_filename, total)
                 time.sleep(0)  # (the GIL to a reader waiting for them)
-                arrays = [hits for hits in rest if len(hits) > 0]
+            if head is not None and not arrays:  # (all its hits among the first)
+                arrays, head = [head], None
             if arrays:
-                search_forms(output_file, merge_order(arrays), corpus)
+                search_forms(output_file, merge_order(arrays), corpus, doc_order, head)
 
 
 def get_word_array(txn, word, overflow_words, db_path):
@@ -290,14 +313,16 @@ COOCCURRENCE_METHODS = {
 
 
 def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index,
-                method, method_arg, overflow_words, object_level, corpus, lock, phrases=None):
+                method, method_arg, overflow_words, object_level, corpus, lock, phrases=None, doc_sort=None):
     """Run search in a background thread. Always finishes the hitlist: as failed if the search raises. phrases are
-    the number of groups of split each term of the query is (see phrase_lengths)."""
+    the number of groups of split each term of the query is (see phrase_lengths). With doc_sort, fields of documents
+    (see HitList.sorts_documents), its hits are written sorted by them."""
     # (multi_word_search imports this module)
     from philologic.runtime.multi_word_search import search_cooccurrences, search_phrase
 
     try:
         write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index)
+        doc_order = HitList.docs_in_sort_order(db_path, doc_sort, ascii_conversion) if doc_sort else None
 
         if phrases is not None and len(phrases) == 1 and method not in ("single_term", "phrase_ordered"):
             # The query is one phrase, a unit for the other searches: whatever they ask of it, it is the phrase
@@ -307,14 +332,14 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
         n_terms = len(phrases) if phrases is not None else len(split)
         span = int(method_arg) if method_arg and int(method_arg) > 0 else max(n_terms - 1, 1)
         if method == "single_term":
-            search_word(db_path, filename, overflow_words, corpus=corpus)
+            search_word(db_path, filename, overflow_words, corpus=corpus, doc_order=doc_order)
         elif method == "phrase_ordered":
-            search_phrase(db_path, filename, overflow_words, corpus=corpus)
+            search_phrase(db_path, filename, overflow_words, corpus=corpus, doc_order=doc_order)
         elif method in COOCCURRENCE_METHODS:
             ordered, exact, in_object = COOCCURRENCE_METHODS[method]
             search_cooccurrences(
                 db_path, filename, overflow_words, ordered, corpus=corpus, level=object_level if in_object else None,
-                max_distance=0 if in_object else span, exact_distance=exact, phrases=phrases
+                max_distance=0 if in_object else span, exact_distance=exact, phrases=phrases, doc_order=doc_order
             )
     except BaseException:
         # What it holds is not the result: don't let it pass for one, and have the next request search again
@@ -323,9 +348,12 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
     HitList.finish_hitlist(filename, lock, f"{method} search complete\n")
 
 
-def start_search(db, terms, filename, lock=None, corpus=None, method=None, method_arg=None, object_level="sent"):
+def start_search(
+    db, terms, filename, lock=None, corpus=None, method=None, method_arg=None, object_level="sent", doc_sort=None
+):
     """Start the search for terms into filename in a background thread, which releases lock (see
-    HitList.claim_hitlist) once done. Returns the number of words per hit."""
+    HitList.claim_hitlist) once done. Returns the number of words per hit. With doc_sort, fields of documents (see
+    HitList.sorts_documents), the hits are written sorted by them."""
     parsed = parse_query(terms, query_patterns=db.locals.query_patterns)
     grouped = group_terms(parsed)
     split = split_terms(grouped)
@@ -336,6 +364,7 @@ def start_search(db, terms, filename, lock=None, corpus=None, method=None, metho
             db.path, filename, split, frequency_file,
             db.locals.ascii_conversion, db.locals["lowercase_index"],
             method, method_arg, db.locals.overflow_words, object_level, corpus, lock, phrase_lengths(grouped),
+            doc_sort,
         ),
         daemon=True,
     )
@@ -359,15 +388,17 @@ def query(
     ascii_conversion=True,
     object_level="sent",
     lock=None,
+    doc_sort=None,
 ):
-    """Runs concordance queries"""
+    """Runs concordance queries. With doc_sort, fields of documents (see HitList.sorts_documents), the search writes
+    its hits sorted by them (rather than have them sorted by sort_order once all are found)."""
     sys.stdout.flush()
     if not filename:
         filename = os.path.join(db.hitlist_dir, str(os.getpid()) + ".hitlist")
     if not os.path.exists(filename):
         Path(filename).touch()
 
-    words_per_hit = start_search(db, terms, filename, lock, corpus, method, method_arg, object_level)
+    words_per_hit = start_search(db, terms, filename, lock, corpus, method, method_arg, object_level, doc_sort)
 
     hits = HitList.HitList(
         filename,

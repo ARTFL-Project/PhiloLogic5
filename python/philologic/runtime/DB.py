@@ -14,6 +14,7 @@ from philologic.runtime.exceptions import BadRequest, NotFound
 from philologic.runtime.HitList import claim_hitlist
 from philologic.runtime.hitlist_dir import get_hitlist_dir
 from philologic.runtime.HitWrapper import HitWrapper, PageWrapper
+from philologic.runtime.sql_validation import validate_column
 
 LEVEL_MAP = {"doc": 1, "div1": 2, "div2": 3, "div3": 4, "para": 5, "sent": 6}
 
@@ -289,6 +290,12 @@ class DB:
             hash.update(method.encode("utf8"))
             hash.update(str(method_arg).encode("utf8"))
             hash.update(str(limit).encode("utf8"))
+            # Sorted by fields of documents, the search writes its hits sorted, as they are found: a hitlist of its own
+            doc_sort = None
+            if sort_order and HitList.sorts_documents(sort_order, self.locals["metadata_types"]):
+                doc_sort = [validate_column(field, self) for field in sort_order]
+                hash.update(f"sorted by {','.join(doc_sort)}".encode("utf8"))
+                sort_order = None
             search_hash = hash.hexdigest()
             search_file = os.path.join(self.hitlist_dir, search_hash + ".hitlist")
             if sort_order == ["rowid"]:
@@ -307,6 +314,7 @@ class DB:
                         raw_bytes=raw_bytes,
                         ascii_conversion=self.locals.ascii_conversion,
                         lock=lock,
+                        doc_sort=doc_sort,
                     )
             parsed = QuerySyntax.parse_query(qs, query_patterns=self.locals.query_patterns)
             grouped = QuerySyntax.group_terms(parsed)
@@ -327,6 +335,7 @@ class DB:
                     corpus=corpus_ids,
                     method=method,
                     method_arg=method_arg,
+                    doc_sort=doc_sort,
                 ),
             )
         if corpus:

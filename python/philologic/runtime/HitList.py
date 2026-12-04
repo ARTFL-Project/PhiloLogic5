@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import sqlite3
 import struct
 import threading
 import time
@@ -46,29 +47,25 @@ def _id_keys(ids, depth):
     return np.ascontiguousarray(ids[:, :depth], dtype=">u4").view(f"S{4 * depth}").ravel()
 
 
-def sort_hits(hits, dbh, sort_order, ascii_conversion):
-    """Order of hits (rows of object ids) sorted by the sort_order metadata of the objects containing them.
+def _field_types(sort_order, metadata_types):
+    """The object types each of the sort_order fields describes (a div field, those of every div level)"""
+    return [{"div1", "div2", "div3"} if metadata_types[f] == "div" else {metadata_types[f]} for f in sort_order]
 
-    Sort fields describe one object type (e.g. doc for author and title), so rather than hits, we sort those
-    objects, then give each hit the rank of the deepest one containing it. Ties, and hits within an object, keep
-    their load order; hits in no such object come last.
 
-    Like HitWrapper, a hit's value for a field is that of the deepest object of the field's type containing it
-    which has one: a div3 without a head shows its div2's or div1's, so it is sorted by that value too.
-    """
-    field_types = []
-    for field in sort_order:
-        philo_type = dbh.locals["metadata_types"][field]
-        field_types.append({"div1", "div2", "div3"} if philo_type == "div" else {philo_type})
+def _objects_in_sort_order(cursor, sort_order, field_types, ascii_conversion, columns=()):
+    """The objects of the types sort_order fields describe (toms rows in load order, with their columns too), their
+    ids (rows of 7), their depths, and their order sorted by their sort keys (stable: those that sort alike in load
+    order). An object's value for a field is that of the deepest object of the field's type containing it which has
+    one (see sort_hits)."""
     philo_types = sorted(validate_philo_type(t) for t in set().union(*field_types))
-    cursor = dbh.dbh.cursor()
     cursor.execute(
-        f"select philo_id, philo_type, {', '.join(sort_order)} from toms "
+        f"select philo_id, philo_type, {', '.join(list(sort_order) + list(columns))} from toms "
         f"where philo_type in ({', '.join('?' for _ in philo_types)}) order by rowid",
         philo_types,
     )
     rows = cursor.fetchall()
-    object_ids = np.array([[int(i) for i in row["philo_id"].split()[:7]] for row in rows], dtype=np.uint32).reshape(-1, 7)
+    object_ids = np.array([[int(i) for i in row["philo_id"].split()[:7]] for row in rows], dtype=np.uint32)
+    object_ids = object_ids.reshape(-1, 7)
     depths = np.array([obj_dict[row["philo_type"]] for row in rows])
 
     missing = sort_key(None, ascii_conversion)
@@ -89,7 +86,22 @@ def sort_hits(hits, dbh, sort_order, ascii_conversion):
                     keys = [p if k == missing else k for k, p in zip(keys, parent)]
                     break
         keys_by_id[philo_id] = object_keys[i] = keys
-    object_order = sorted(range(len(rows)), key=object_keys.__getitem__)
+    return rows, object_ids, depths, sorted(range(len(rows)), key=object_keys.__getitem__)
+
+
+def sort_hits(hits, dbh, sort_order, ascii_conversion):
+    """Order of hits (rows of object ids) sorted by the sort_order metadata of the objects containing them.
+
+    Sort fields describe one object type (e.g. doc for author and title), so rather than hits, we sort those
+    objects, then give each hit the rank of the deepest one containing it. Ties, and hits within an object, keep
+    their load order; hits in no such object come last.
+
+    Like HitWrapper, a hit's value for a field is that of the deepest object of the field's type containing it
+    which has one: a div3 without a head shows its div2's or div1's, so it is sorted by that value too.
+    """
+    rows, object_ids, depths, object_order = _objects_in_sort_order(
+        dbh.dbh.cursor(), sort_order, _field_types(sort_order, dbh.locals["metadata_types"]), ascii_conversion
+    )
     object_ranks = np.empty(len(rows), dtype=np.int64)
     object_ranks[object_order] = np.arange(len(rows))
 
@@ -106,6 +118,61 @@ def sort_hits(hits, dbh, sort_order, ascii_conversion):
         ranks[matched] = ranks_at_depth[found[matched]]
         unranked &= ~matched
     return np.argsort(ranks, kind="stable")
+
+
+def sorts_documents(sort_order, metadata_types):
+    """Whether hits sorted by sort_order are those of each document in turn, the documents sorted: whether its fields
+    all describe documents (as author and title do). A search can then write its hits sorted (see
+    docs_in_sort_order) rather than have them sorted once all are found."""
+    return bool(sort_order) and all(metadata_types.get(field) == "doc" for field in sort_order)
+
+
+_docs_in_sort_order = {}  # (toms.db, its identity, sort_order, ascii_conversion) -> docs_in_sort_order's
+_docs_lock = threading.Lock()
+
+
+def docs_in_sort_order(db_path, sort_order, ascii_conversion):
+    """The ids of the documents of the database at db_path (its data directory), sorted by sort_order, fields of
+    documents (see sorts_documents), as sort_hits sorts them, and their number of words, if toms has them (else
+    None). The hits of a search sorted by sort_order are those of each of them in turn: those of documents without a
+    row of their own come last (see sort_hits). Kept for the next search, for as long as toms.db is the same file."""
+    path = os.path.join(db_path, "toms.db")
+    key = (path, _file_identity(path), tuple(sort_order), ascii_conversion)
+    with _docs_lock:
+        if key in _docs_in_sort_order:
+            return _docs_in_sort_order[key]
+    connection = sqlite3.connect(path)
+    try:
+        connection.row_factory = sqlite3.Row
+        cursor = connection.cursor()
+        has_counts = "word_count" in {row[1] for row in cursor.execute("pragma table_info(toms)")}
+        rows, object_ids, _, order = _objects_in_sort_order(
+            cursor, sort_order, [{"doc"}] * len(sort_order), ascii_conversion, ("word_count",) if has_counts else ()
+        )
+    finally:
+        connection.close()
+    docs = np.ascontiguousarray(object_ids[order, 0])
+    word_counts = None
+    if has_counts:
+        word_counts = np.array([_whole_number(rows[i]["word_count"]) for i in order], dtype=np.int64)
+    if _file_identity(path) == key[1]:  # (not replaced while read: then kept for the next search)
+        with _docs_lock:
+            for old in [k for k in _docs_in_sort_order if k[0] == path and k[1] != key[1]]:  # of a toms.db replaced
+                del _docs_in_sort_order[old]
+            _docs_in_sort_order[key] = (docs, word_counts)
+    return docs, word_counts
+
+
+def _file_identity(path):
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _whole_number(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def open_sorted_hitlist(hitlist, dbh, sort_order, ascii_conversion):
@@ -243,7 +310,7 @@ def claim_hitlist(filename):
         os.close(fd)
         fd = new_fd
         break
-    for suffix in (".done", ".terms"):  # left behind by an earlier producer, or by a hitlist cleanup removed
+    for suffix in (".done", ".terms", ".total"):  # left behind by an earlier producer, or by a hitlist cleanup removed
         try:
             os.remove(filename + suffix)
         except FileNotFoundError:
@@ -288,10 +355,11 @@ def fail_hitlist(filename, lock):
     for its result, and remove it, so that the next request for it produces it again."""
     fd = lock.fd if lock is not None else None
     if fd is not None and _same_file(fd, filename):
-        try:
-            os.remove(filename)
-        except FileNotFoundError:
-            pass
+        for path in (filename, filename + ".total"):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
     finish_hitlist(filename, lock, FAILED)
 
 
@@ -301,6 +369,15 @@ def _read_flag(filename):
         with open(filename + ".done", encoding="utf8") as flag:
             return flag.read()
     except FileNotFoundError:
+        return None
+
+
+def _read_total(filename):
+    """The number of hits a hitlist's search said it will have (see Query.write_total), or None if it hasn't."""
+    try:
+        with open(filename + ".total", encoding="utf8") as total:
+            return int(total.read())
+    except (FileNotFoundError, ValueError):
         return None
 
 
@@ -373,10 +450,16 @@ class HitList(object):
         self.update()
 
         self.data_file = self.filename
-        if self.sort_order:
+        self.ascii_conversion = ascii_conversion
+        if self.sort_order:  # complete, but sorted once a hit is read (see _sorted): its number needs no sort
             self.sort_order = [validate_column(col, dbh) for col in self.sort_order]
             self.finish()
-            self.data_file, self.fh = open_sorted_hitlist(self, dbh, self.sort_order, ascii_conversion)
+
+    def _sorted(self):
+        """Read hits from the sorted copy of the hitlist, once complete, if it has a sort order"""
+        if self.sort_order and self.fh is self.hitlist_fh:
+            self.finish()
+            self.data_file, self.fh = open_sorted_hitlist(self, self.dbh, self.sort_order, self.ascii_conversion)
             self.position = 0
 
     def _open_hitlist(self):
@@ -463,6 +546,7 @@ class HitList(object):
             iter_position += 1
 
     def seek(self, n):
+        self._sorted()
         if self.position == n:
             pass
         else:
@@ -502,6 +586,14 @@ class HitList(object):
         """Wait until the hitlist has n hits, or is done with fewer."""
         self._wait(lambda: n <= len(self))
 
+    def total(self):
+        """The number of hits of the complete hitlist: as soon as its search knows it (that of a word, from the
+        index: see Query.write_total), else once it is done."""
+        known = []
+        if self._wait(lambda: known.append(_read_total(self.filename)) or known[-1] is not None):
+            return known[-1]
+        return len(self)
+
     def _wait(self, enough):
         """Wait until enough() or the hitlist is done; return whether enough(). Checked every millisecond at first, as
         a search's first hits come soon, then every 10 at most."""
@@ -520,16 +612,18 @@ class HitList(object):
         return fh.read(size)
 
     def read_raw(self, offset=0, size=-1):
-        """The hitlist's bytes from offset, as its producer wrote them (in load order, whatever the sort), read from
-        the file this HitList has open: unlike reading it by name, this survives the hitlist cleanup removing it."""
+        """The hitlist's bytes from offset, as its producer wrote them (in load order, whatever the sort, unless the
+        search wrote them sorted: see DB.query), read from the file this HitList has open: unlike reading it by name,
+        this survives the hitlist cleanup removing it."""
         return self._read_at(self.hitlist_fh, offset, size)
 
     def read_data(self, offset=0, size=-1):
         """Like read_raw, but in this HitList's order: from its sorted copy if it has a sort order."""
+        self._sorted()
         return self._read_at(self.fh, offset, size)
 
     def read_array(self):
-        """All the hits of the complete hitlist, in load order, as rows of an array."""
+        """All the hits of the complete hitlist, as its producer wrote them (see read_raw), as rows of an array."""
         self.finish()
         return np.frombuffer(self.read_raw(), dtype=np.uint32).reshape(-1, self.length)
 
@@ -540,6 +634,7 @@ class HitList(object):
     def readhit(self, n):
         # reads hitlist into buffer, unpacks
         # should do some work to read k at once, track buffer state.
+        self._sorted()
         if not self.done:
             self.update()
         if not self._wait(lambda: n < len(self)):
@@ -637,6 +732,9 @@ class NoHits(object):
         self.done = True
 
     def __len__(self):
+        return 0
+
+    def total(self):
         return 0
 
     def __getitem__(self, item):

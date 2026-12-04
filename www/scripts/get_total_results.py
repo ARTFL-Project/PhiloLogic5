@@ -14,7 +14,13 @@ def get_total_results(request, config):
         )
         hits = db.query(request["q"], method, method_arg, **request.metadata)
     else:
-        hits = db.query(request["q"], request["method"], request["arg"], **request.metadata)
-    hits.finish()
-    total_results = len(hits)
-    return total_results
+        hits = db.query(
+            request["q"], request["method"], request["arg"], sort_order=search_sort(request), **request.metadata
+        )
+    return hits.total()
+
+
+def search_sort(request):
+    """The sort of a concordance's hits, for its total (or statistics) to come from its own search, which a sort by
+    fields of documents writes sorted"""
+    return request["sort_order"] if request.report == "concordance" else ["rowid"]

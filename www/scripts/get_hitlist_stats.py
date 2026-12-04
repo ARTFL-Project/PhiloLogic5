@@ -1,6 +1,7 @@
 import os
 import numpy as np
 from philologic.runtime.DB import DB
+from .get_total_results import search_sort
 from philologic.runtime.sql_validation import validate_column, validate_philo_type
 
 OBJECT_LEVEL = {"doc": 6, "div1": 5, "div2": 4, "div3": 3, "para": 2, "sent": 1}
@@ -25,6 +26,7 @@ def get_hitlist_stats(request, config):
             request["q"],
             request["method"],
             request["arg"],
+            sort_order=search_sort(request),
             raw_results=True,
             **request.metadata,
         )
