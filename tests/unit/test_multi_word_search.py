@@ -15,11 +15,11 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 
 import philologic.runtime.Query  # noqa: F401 (sets the Numba cache directory)
 from philologic.runtime.multi_word_search import (
+    _common_sentence_hits,
     _cooc_match_doc_two_groups,
-    _find_common_sentences,
     _groups_overlap,
     _in_text_order,
-    _process_n_groups,
+    _match_n_groups,
 )
 
 
@@ -61,11 +61,7 @@ def search_rows(sentences, groups, ordered, max_distance=0, exact=False):
     if len(groups) == 2:
         rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
     else:
-        data = _find_common_sentences(hits, 6)
-        if data is None:
-            return np.empty((0, 7 + 2 * len(groups)), dtype=np.uint32)
-        rows = _process_n_groups([d[0] for d in data], [d[1] for d in data], ordered, list(range(len(groups))),
-                                 max_distance, exact, len(groups), None, 0, dedup)
+        rows = _match_n_groups(hits, 6, ordered, max_distance, exact, None, 0, dedup)
     return _in_text_order(rows)
 
 
@@ -75,11 +71,7 @@ def search(sentences, groups, ordered, max_distance=0, exact=False):
     if len(groups) == 2:
         rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
     else:
-        data = _find_common_sentences(hits, 6)
-        if data is None:
-            return []
-        rows = _process_n_groups([d[0] for d in data], [d[1] for d in data], ordered, list(range(len(groups))),
-                                 max_distance, exact, len(groups), None, 0, dedup)
+        rows = _match_n_groups(hits, 6, ordered, max_distance, exact, None, 0, dedup)
     return positions(rows, len(groups))
 
 
@@ -151,9 +143,14 @@ class TestTextOrder:
     def test_sentences_past_255(self):
         """Their ids were sorted by their bytes, little-endian: 256 (00 01 00 00) came before 255 (ff 00 00 00)."""
         sentences = [["a", "b"]] * 300
-        hits = [make_hits(sentences, {w}) for w in "ab"]
-        common = _find_common_sentences(hits + [make_hits(sentences, {"a", "b"})], 6)
-        sentence_ids = [int(s) for s in common[0][0][:, 5]]
+        hits = [make_hits(sentences, {w}) for w in "ab"] + [make_hits(sentences, {"a", "b"})]
+        sizes = np.array([len(h) for h in hits], dtype=np.int64)
+        offsets = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+        common, common_offsets, common_sizes, n_sentences = _common_sentence_hits(
+            np.concatenate(hits), offsets, sizes, len(hits), 6
+        )
+        sentence_ids = [int(s) for s in common[: common_sizes[0].sum(), 5]]
+        assert n_sentences == 300
         assert sentence_ids == sorted(sentence_ids) == list(range(1, 301))
 
     def test_sorts_only_when_needed(self):

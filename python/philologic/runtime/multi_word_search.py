@@ -21,6 +21,7 @@ numba.config.CACHE_DIR = cache_dir
 
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.Query import (
+    EARLY_FLUSH_HITS,
     _find_doc_boundaries,
     _load_word_arrays,
     _load_word_group_hits,
@@ -30,136 +31,99 @@ from philologic.runtime.Query import (
 )
 
 
+def _doc_ids(arrays):
+    """The ids of the documents of hit arrays, sorted, once each: by a scan of each array (each is sorted), not a sort
+    of all their hits"""
+    per_array = []
+    for arr in arrays:
+        if len(arr):
+            doc_col = arr[:, 0]
+            per_array.append(doc_col[np.concatenate(([0], np.flatnonzero(doc_col[1:] != doc_col[:-1]) + 1))])
+    if not per_array:
+        return np.empty(0, dtype=np.uint32)
+    return per_array[0] if len(per_array) == 1 else np.unique(np.concatenate(per_array))
+
+
+def _write_hits(output_file, hits):
+    """Write hits to a hitlist, flushed while its first EARLY_FLUSH_HITS are going out: a reader then gets its first
+    page as soon as the search finds it, not once the file's buffer is full"""
+    if len(hits) == 0:
+        return
+    written = output_file.tell()
+    output_file.write(hits.tobytes())
+    if written < EARLY_FLUSH_HITS * hits.shape[1] * hits.itemsize:
+        output_file.flush()
+
+
 # ── Numba kernels ─────────────────────────────────────────────────────────────
 
-def _find_sentence_boundaries(hits, cooc_slice=6):
-    """Find sentence boundaries within a document's hits.
-
-    Returns: (unique_sentences, start_indices) similar to _find_doc_boundaries.
-    Sentence ID is the first `cooc_slice` columns.
-    """
-    if len(hits) == 0:
-        return np.empty((0, cooc_slice), dtype=np.uint32), np.array([0], dtype=np.int64)
-
-    sent_ids = hits[:, :cooc_slice]
-    # Find where sentence changes
-    changes = np.where(np.any(sent_ids[1:] != sent_ids[:-1], axis=1))[0] + 1
-    starts = np.concatenate([[0], changes])
-    unique_sents = sent_ids[starts]
-    starts = np.concatenate([starts, [len(hits)]])
-    return unique_sents, starts
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _compare_sentences(hits, i, j, n_cols):
+    """-1, 0 or 1 as the text object (first n_cols ids) of hits[i] is before, the same as or after that of hits[j]"""
+    for c in range(n_cols):
+        if hits[i, c] < hits[j, c]:
+            return -1
+        if hits[i, c] > hits[j, c]:
+            return 1
+    return 0
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _intersect_sorted_rows(arr1, arr2, n_cols):
-    """O(n+m) intersection of two sorted 2D arrays by first n_cols columns.
+def _common_sentence_hits(doc_hits, group_offsets, group_sizes, n_groups, cooc_slice):
+    """The hits of each group in the text objects (sentences: their first cooc_slice ids) where every group has hits.
 
-    Returns indices into arr1 and arr2 where rows match.
-    Assumes both arrays are sorted and have unique rows (by first n_cols).
-    """
-    n1, n2 = len(arr1), len(arr2)
-    if n1 == 0 or n2 == 0:
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-
-    # Pre-allocate for worst case
-    max_matches = min(n1, n2)
-    idx1 = np.empty(max_matches, dtype=np.int64)
-    idx2 = np.empty(max_matches, dtype=np.int64)
-
-    i, j, k = 0, 0, 0
-    while i < n1 and j < n2:
-        # Compare rows lexicographically by first n_cols columns
-        cmp = 0
-        for c in range(n_cols):
-            if arr1[i, c] < arr2[j, c]:
-                cmp = -1
+    doc_hits has the hits of a document of each group one after the other, from group_offsets, each group's sorted.
+    Returns them group after group, the offset of each group, the number of hits of each group in each common
+    sentence (n_groups x sentences), and the number of sentences, as _process_n_groups_numba takes them."""
+    pos = group_offsets.copy()
+    end = group_offsets + group_sizes
+    most = group_sizes.min()  # no more common sentences than the hits of the group with the fewest
+    run_start = np.empty((n_groups, most), dtype=np.int64)
+    run_length = np.empty((n_groups, most), dtype=np.int64)
+    n_sentences = 0
+    exhausted = most == 0
+    while not exhausted:
+        lead = 0  # the group whose next sentence is the furthest: the others catch up with it
+        for g in range(1, n_groups):
+            if _compare_sentences(doc_hits, pos[g], pos[lead], cooc_slice) > 0:
+                lead = g
+        same = True
+        for g in range(n_groups):
+            while pos[g] < end[g] and _compare_sentences(doc_hits, pos[g], pos[lead], cooc_slice) < 0:
+                pos[g] += 1
+            if pos[g] == end[g]:
+                exhausted = True
                 break
-            elif arr1[i, c] > arr2[j, c]:
-                cmp = 1
-                break
-
-        if cmp == 0:  # Equal
-            idx1[k] = i
-            idx2[k] = j
-            k += 1
-            i += 1
-            j += 1
-        elif cmp < 0:
-            i += 1
-        else:
-            j += 1
-
-    return idx1[:k], idx2[:k]
-
-
-def _find_common_sentences(hits_list, cooc_slice=6):
-    """Find common sentences using Numba-optimized sorted intersection.
-
-    Same interface as _find_common_sentences_numpy but uses O(n+m) merge
-    instead of O(n log n) intersect1d.
-    """
-    n_groups = len(hits_list)
-
-    # Get sentence boundaries for each group
-    sent_info = []
-    for hits in hits_list:
-        unique_sents, starts = _find_sentence_boundaries(hits, cooc_slice)
-        sent_info.append((unique_sents, starts, hits))
-
-    # Start with first group's sentences as the "common" set
-    common_sents = np.ascontiguousarray(sent_info[0][0])
-    group_indices = [None] * n_groups
-    group_indices[0] = np.arange(len(common_sents), dtype=np.int64)
-
-    # Intersect with each subsequent group
-    for g in range(1, n_groups):
-        group_sents = np.ascontiguousarray(sent_info[g][0])
-
-        # Find intersection indices
-        idx_common, idx_group = _intersect_sorted_rows(common_sents, group_sents, cooc_slice)
-
-        if len(idx_common) == 0:
-            return None
-
-        # Update all previous group indices to map through the intersection
-        for prev_g in range(g):
-            group_indices[prev_g] = group_indices[prev_g][idx_common]
-        group_indices[g] = idx_group
-
-        # Narrow common_sents to the intersection
-        common_sents = common_sents[idx_common]
-
-    n_common = len(common_sents)
-    if n_common == 0:
-        return None
-
-    # The common sentences are in the order of the text, as the hits they come from (a merge of sorted rows keeps it)
-
-    # Collect hits for common sentences from each group
-    result = []
-    for g in range(n_groups):
-        unique_sents, starts, hits = sent_info[g]
-        indices = group_indices[g]
-
-        # Get start/end for each common sentence
-        group_starts = starts[indices]
-        group_ends = starts[indices + 1]
-        counts = group_ends - group_starts
-
-        # Gather hits
-        total_hits = counts.sum()
-        if total_hits == 0:
-            result.append((np.empty((0, 9), dtype=np.uint32), np.array([], dtype=np.int32)))
+            if _compare_sentences(doc_hits, pos[g], pos[lead], cooc_slice) != 0:
+                same = False
+        if exhausted or not same:
             continue
-
-        # Build gather indices
-        offsets = np.arange(total_hits) - np.repeat(np.concatenate([[0], np.cumsum(counts)[:-1]]), counts)
-        gather_idx = np.repeat(group_starts, counts) + offsets
-
-        gathered_hits = hits[gather_idx]
-        result.append((gathered_hits, counts.astype(np.int32)))
-
-    return result
+        for g in range(n_groups):
+            first = pos[g]
+            pos[g] += 1
+            while pos[g] < end[g] and _compare_sentences(doc_hits, pos[g], first, cooc_slice) == 0:
+                pos[g] += 1
+            run_start[g, n_sentences] = first
+            run_length[g, n_sentences] = pos[g] - first
+            if pos[g] == end[g]:
+                exhausted = True
+        n_sentences += 1
+    offsets = np.empty(n_groups, dtype=np.int64)
+    sizes = np.empty((n_groups, n_sentences), dtype=np.int64)
+    n_rows = 0
+    for g in range(n_groups):
+        offsets[g] = n_rows
+        for k in range(n_sentences):
+            sizes[g, k] = run_length[g, k]
+            n_rows += run_length[g, k]
+    hits = np.empty((n_rows, doc_hits.shape[1]), dtype=doc_hits.dtype)
+    row = 0
+    for g in range(n_groups):
+        for k in range(n_sentences):
+            for i in range(run_start[g, k], run_start[g, k] + run_length[g, k]):
+                hits[row] = doc_hits[i]
+                row += 1
+    return hits, offsets, sizes, n_sentences
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
@@ -416,33 +380,18 @@ def _process_n_groups_numba(all_hits, all_sizes, group_offsets, n_groups, n_sent
     return output[:out_idx]
 
 
-def _process_n_groups(hits_list, sizes_list, cooc_order, mapping_order,
-                       max_distance, exact_distance, n_groups, phrase_next, phrase_words, dedup):
-    """Process N word groups (general case) - prepares data for Numba kernel."""
-    n_sentences = len(sizes_list[0])
-
-    # Prepare data for Numba function
-    # Concatenate all hits into single array
-    total_hits = sum(len(h) for h in hits_list)
-    all_hits = np.empty((total_hits, 9), dtype=np.uint32)
-    group_offsets = np.empty(n_groups, dtype=np.int64)
-
-    offset = 0
-    for g in range(n_groups):
-        group_offsets[g] = offset
-        all_hits[offset:offset + len(hits_list[g])] = hits_list[g]
-        offset += len(hits_list[g])
-
-    # Convert sizes to 2D array
-    all_sizes = np.array(sizes_list, dtype=np.int64)
-
-    # Convert mapping_order to numpy array
-    mapping_order_arr = np.array(mapping_order, dtype=np.int64)
-
-    # Call Numba function - returns numpy array directly
+def _match_n_groups(doc_hits, cooc_slice, cooc_order, max_distance, exact_distance, phrase_next, phrase_words, dedup):
+    """The hits of a search of N word groups in a document, doc_hits holding the hits of each group there (sorted)."""
+    n_groups = len(doc_hits)
+    group_sizes = np.array([len(h) for h in doc_hits], dtype=np.int64)
+    group_offsets = np.zeros(n_groups, dtype=np.int64)
+    group_offsets[1:] = np.cumsum(group_sizes)[:-1]
+    hits, offsets, sizes, n_sentences = _common_sentence_hits(
+        np.concatenate(doc_hits), group_offsets, group_sizes, n_groups, cooc_slice
+    )
     return _process_n_groups_numba(
-        all_hits, all_sizes, group_offsets, n_groups, n_sentences,
-        cooc_order, mapping_order_arr, max_distance, exact_distance, phrase_next, phrase_words, dedup
+        hits, sizes, offsets, n_groups, n_sentences, cooc_order, np.arange(n_groups, dtype=np.int64), max_distance,
+        exact_distance, phrase_next, phrase_words, dedup
     )
 
 
@@ -826,7 +775,7 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
             rare_group_idx = int(np.argmin(np.array(group_counts)))
             rare_arrays = group_arrays[rare_group_idx]
 
-            rare_doc_ids = np.unique(np.concatenate([arr[:, 0] for arr in rare_arrays]))
+            rare_doc_ids = _doc_ids(rare_arrays)
             batch = min(500, len(rare_doc_ids))
 
             with open(hitlist_filename, "wb") as output_file:
@@ -841,7 +790,6 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
                         all_form_lefts.append(fl)
                         all_form_rights.append(fr)
 
-                    flushed = False
                     for d_idx in range(batch):
                         skip_doc = False
                         group_doc_slices = [None] * n_groups
@@ -857,18 +805,14 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
                                 break
                             doc_hits = np.concatenate(parts) if len(parts) > 1 else parts[0]
                             if len(parts) > 1:
-                                doc_hits = np.ascontiguousarray(doc_hits[np.argsort(doc_hits[:, 8])])
+                                doc_hits = np.ascontiguousarray(doc_hits[np.argsort(doc_hits[:, 8], kind="stable")])
                             group_doc_slices[g] = doc_hits
 
                         if skip_doc:
                             continue
 
                         result = _phrase_process_doc(group_doc_slices, n_groups, rare_group_idx, out_cols)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
-                            if not flushed:
-                                output_file.flush()
-                                flushed = True
+                        _write_hits(output_file, result)
 
                 # Phase 2: per-form processing for remaining docs (no global merge)
                 n_remaining = len(rare_doc_ids) - batch
@@ -899,15 +843,14 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
                                 break
                             doc_hits = np.concatenate(parts) if len(parts) > 1 else parts[0]
                             if len(parts) > 1:
-                                doc_hits = np.ascontiguousarray(doc_hits[np.argsort(doc_hits[:, 8])])
+                                doc_hits = np.ascontiguousarray(doc_hits[np.argsort(doc_hits[:, 8], kind="stable")])
                             group_doc_slices[g] = doc_hits
 
                         if skip_doc:
                             continue
 
                         result = _phrase_process_doc(group_doc_slices, n_groups, rare_group_idx, out_cols)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
+                        _write_hits(output_file, result)
         else:
             # Corpus-filtered: use merged path
             all_hits = []
@@ -934,7 +877,6 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
                 rights[g] = np.searchsorted(g_doc_ids, rare_docs, side='right')
 
             with open(hitlist_filename, "wb") as output_file:
-                flushed = False
                 for d_idx in range(len(rare_docs)):
                     rare_doc_hits = all_hits[rare_group_idx][rare_starts[d_idx]:rare_starts[d_idx + 1]]
 
@@ -956,11 +898,7 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None):
                         continue
 
                     result = _phrase_process_doc(group_doc_slices, n_groups, rare_group_idx, out_cols)
-                    if len(result) > 0:
-                        output_file.write(result.tobytes())
-                        if not flushed:
-                            output_file.flush()
-                            flushed = True
+                    _write_hits(output_file, result)
 
 
 def search_within_word_span(db_path, hitlist_filename, overflow_words, n, cooc_order, exact_distance, corpus=None,
@@ -1013,7 +951,6 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
     """
     cooc_slice = 6 if level in (None, "sent") else 5
     n_groups = len(word_groups)
-    mapping_order = list(range(n_groups))
     # For each group, whether the next one is the next word of the same phrase: only the N-group path checks it
     phrase_next = np.zeros(n_groups, dtype=np.bool_)
     first = 0
@@ -1042,7 +979,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
             # Phase 1: merge-free early flush using per-form arrays for BOTH groups
             # Extract unique doc IDs from rare group without merging
             if rare_arrays:
-                rare_doc_ids = np.unique(np.concatenate([arr[:, 0] for arr in rare_arrays]))
+                rare_doc_ids = _doc_ids(rare_arrays)
             else:
                 rare_doc_ids = np.empty(0, dtype=np.uint32)
 
@@ -1061,7 +998,6 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                     common_form_rights = [np.searchsorted(arr[:, 0], batch_docs, side='right')
                                           for arr in common_arrays]
 
-                    flushed = False
                     for d_idx in range(batch):
                         # Gather rare-group hits from all form arrays
                         r_parts = []
@@ -1073,7 +1009,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         rare_doc = np.concatenate(r_parts) if len(r_parts) > 1 else r_parts[0]
                         if len(r_parts) > 1:
-                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8])])
+                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8], kind="stable")])
 
                         # Gather common-group hits from all form arrays
                         c_parts = []
@@ -1085,7 +1021,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         common_doc = np.concatenate(c_parts) if len(c_parts) > 1 else c_parts[0]
                         if len(c_parts) > 1:
-                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8])])
+                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8], kind="stable")])
 
                         # Call per-document kernel (group 0 = first positional group)
                         if rare_idx == 0:
@@ -1097,11 +1033,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                                 common_doc, rare_doc, cooc_slice,
                                 cooc_order, max_distance, exact_distance, dedup)
                         result = _in_text_order(result)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
-                            if not flushed:
-                                output_file.flush()
-                                flushed = True
+                        _write_hits(output_file, result)
 
                 # Phase 2: per-doc processing for ALL remaining docs (no merge)
                 n_remaining_docs = len(rare_doc_ids) - batch
@@ -1128,7 +1060,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         rare_doc = np.concatenate(r_parts) if len(r_parts) > 1 else r_parts[0]
                         if len(r_parts) > 1:
-                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8])])
+                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8], kind="stable")])
 
                         c_parts = []
                         for k in range(len(common_arrays)):
@@ -1139,7 +1071,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         common_doc = np.concatenate(c_parts) if len(c_parts) > 1 else c_parts[0]
                         if len(c_parts) > 1:
-                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8])])
+                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8], kind="stable")])
 
                         if rare_idx == 0:
                             result = _cooc_match_doc_two_groups(
@@ -1150,11 +1082,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                                 common_doc, rare_doc, cooc_slice,
                                 cooc_order, max_distance, exact_distance, dedup)
                         result = _in_text_order(result)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
-                            if not flushed:
-                                output_file.flush()
-                                flushed = True
+                        _write_hits(output_file, result)
         else:
             # N-group or corpus-filtered path
             # Load per-form arrays for all groups (no eager merge)
@@ -1176,7 +1104,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
             # Get unique doc IDs from rare group
             rare_arrays = group_arrays[rare_idx]
             if rare_arrays:
-                rare_doc_ids_all = np.unique(np.concatenate([arr[:, 0] for arr in rare_arrays]))
+                rare_doc_ids_all = _doc_ids(rare_arrays)
             else:
                 rare_doc_ids_all = np.empty(0, dtype=np.uint32)
 
@@ -1197,7 +1125,6 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                     # 2-group corpus-filtered: per-doc processing
                     common_idx = 1 - rare_idx
                     common_arrays = group_arrays[common_idx]
-                    flushed = False
                     for d_idx in range(len(rare_doc_ids_all)):
                         r_parts = []
                         for k in range(len(rare_arrays)):
@@ -1209,7 +1136,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         rare_doc = np.concatenate(r_parts) if len(r_parts) > 1 else r_parts[0]
                         if len(r_parts) > 1:
-                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8])])
+                            rare_doc = np.ascontiguousarray(rare_doc[np.argsort(rare_doc[:, 8], kind="stable")])
 
                         c_parts = []
                         for k in range(len(common_arrays)):
@@ -1221,7 +1148,7 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                             continue
                         common_doc = np.concatenate(c_parts) if len(c_parts) > 1 else c_parts[0]
                         if len(c_parts) > 1:
-                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8])])
+                            common_doc = np.ascontiguousarray(common_doc[np.argsort(common_doc[:, 8], kind="stable")])
 
                         if rare_idx == 0:
                             result = _cooc_match_doc_two_groups(
@@ -1232,15 +1159,10 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                                 common_doc, rare_doc, cooc_slice,
                                 cooc_order, max_distance, exact_distance, dedup)
                         result = _in_text_order(result)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
-                            if not flushed:
-                                output_file.flush()
-                                flushed = True
+                        _write_hits(output_file, result)
 
                 else:
                     # N-group case: per-document loop with per-form extraction
-                    flushed = False
                     for d_idx in range(len(rare_doc_ids_all)):
                         skip_doc = False
                         doc_hits = [None] * n_groups
@@ -1256,28 +1178,16 @@ def _search_two_groups_batched(db_path, hitlist_filename, word_groups, overflow_
                                 break
                             doc_h = np.concatenate(parts) if len(parts) > 1 else parts[0]
                             if len(parts) > 1:
-                                doc_h = np.ascontiguousarray(doc_h[np.argsort(doc_h[:, 8])])
+                                doc_h = np.ascontiguousarray(doc_h[np.argsort(doc_h[:, 8], kind="stable")])
                             doc_hits[g] = doc_h
 
                         if skip_doc:
                             continue
 
-                        common_sent_data = _find_common_sentences(doc_hits, cooc_slice)
-                        if common_sent_data is None:
-                            continue
-
-                        hits_list = [data[0] for data in common_sent_data]
-                        sizes_list = [data[1] for data in common_sent_data]
-
-                        result = _process_n_groups(
-                            hits_list, sizes_list, cooc_order, mapping_order,
-                            max_distance, exact_distance, n_groups, phrase_next, phrase_words, dedup
+                        result = _match_n_groups(
+                            doc_hits, cooc_slice, cooc_order, max_distance, exact_distance, phrase_next, phrase_words,
+                            dedup
                         )
-
                         result = _in_text_order(result)
-                        if len(result) > 0:
-                            output_file.write(result.tobytes())
-                            if not flushed:
-                                output_file.flush()
-                                flushed = True
+                        _write_hits(output_file, result)
 

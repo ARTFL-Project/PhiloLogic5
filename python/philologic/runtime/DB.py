@@ -97,6 +97,7 @@ class DB:
         """Pre-fetch all toms rows needed for a hitlist page slice in one batch query."""
         if not hasattr(hits, "filename"):
             return
+        hits.wait_for(end)  # the hits of the page, which a search may not have found yet
         needed_levels = {1}  # always need doc level
         for f_type in self.locals["metadata_types"].values():
             if f_type in LEVEL_MAP:
