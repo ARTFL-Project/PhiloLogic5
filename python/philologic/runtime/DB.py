@@ -134,11 +134,13 @@ class DB:
             return ""
 
     def get_line(self, byte_offset, doc_id):
-        """Retrieve line data"""
+        """The line of a document around a byte offset. Its bytes are stored as text: compared as numbers (as text,
+        "99" is after "100")."""
         c = self.dbh.cursor()
         try:
             c.execute(
-                "SELECT * FROM lines WHERE doc_id=? and start_byte < ? and end_byte > ? LIMIT 1",
+                "SELECT * FROM lines WHERE doc_id=? and CAST(start_byte AS INTEGER) < ? "
+                "and CAST(end_byte AS INTEGER) > ? LIMIT 1",
                 (doc_id, byte_offset, byte_offset),
             )
             return c.fetchone()
