@@ -57,30 +57,22 @@ class TestShakespeareCorpusBuild:
 
     def test_word_index_has_content(self, shakespeare_db_path):
         """Test that word index has reasonable content."""
-        import lmdb
+        from philologic.runtime.lmdb_env import lmdb_env  # (as searches open it, which keep it open)
 
         lmdb_path = Path(shakespeare_db_path) / "words.lmdb"
-        env = lmdb.open(str(lmdb_path), readonly=True)
-
-        with env.begin() as txn:
+        with lmdb_env(str(lmdb_path)) as env, env.begin() as txn:
             common_words = [b"the", b"and", b"to", b"of", b"a"]
             found_count = sum(1 for w in common_words if txn.get(w) is not None)
             assert found_count == len(common_words), "Common words should be indexed"
 
-        env.close()
-
     def test_lmdb_index_valid(self, shakespeare_db_path):
         """Test that LMDB word index is valid and queryable."""
-        import lmdb
+        from philologic.runtime.lmdb_env import lmdb_env  # (as searches open it, which keep it open)
 
         lmdb_path = Path(shakespeare_db_path) / "words.lmdb"
-        env = lmdb.open(str(lmdb_path), readonly=True)
-
-        with env.begin() as txn:
+        with lmdb_env(str(lmdb_path)) as env, env.begin() as txn:
             assert txn.get(b"the") is not None, "'the' should be indexed"
             assert txn.get(b"hamlet") is not None, "'hamlet' should be indexed"
-
-        env.close()
 
 
 @pytest.mark.integration

@@ -13,7 +13,7 @@ import regex as re
 
 from philologic.runtime import HitList
 from philologic.runtime.exceptions import BadRequest
-from philologic.runtime.lmdb_env import lmdb_env
+from philologic.runtime.lmdb_env import lmdb_env, mapped_file
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
 
 
@@ -38,9 +38,13 @@ def _stored_hits(db_path, txn, word, overflow_words):
         if not buffer:
             return None
         return np.frombuffer(buffer, dtype=np.uint32).reshape(-1, 9)
-    file_path = os.path.join(db_path, "overflow_words", f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin")
-    # as a plain array: slicing a memmap is slow
-    return np.memmap(file_path, dtype=np.uint32, mode="r").view(np.ndarray).reshape(-1, 9)
+    return np.frombuffer(_overflow_file(db_path, word), dtype=np.uint32).reshape(-1, 9)
+
+
+def _overflow_file(db_path, word):
+    """The bytes of the file of a word the index has on its own, kept mapped with the index (see lmdb_env)"""
+    file_name = f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin"
+    return mapped_file(os.path.join(db_path, "overflow_words", file_name), os.path.join(db_path, "words.lmdb"))
 
 
 def _word_hits(db_path, txn, word, overflow_words):
@@ -188,20 +192,6 @@ def _write_with_early_flush(output_file, data):
         output_file.write(mv[_EARLY_FLUSH_BYTES:])
 
 
-def _stream_file_with_early_flush(source_path, output_file):
-    """Stream from a file with an early flush after the first chunk."""
-    with open(source_path, "rb") as src:
-        first_chunk = src.read(_EARLY_FLUSH_BYTES)
-        if first_chunk:
-            output_file.write(first_chunk)
-            output_file.flush()
-        while True:
-            chunk = src.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            output_file.write(chunk)
-
-
 def search_word(db_path, hitlist_filename, overflow_words, corpus=None):
     """Search for a single word: the words of the .terms file, the forms of the term (as the index has them, each in
     index order). The hits of one form are written as the index has them; those of several, or only those in the
@@ -217,8 +207,7 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None):
                     if buffer is not None:
                         _write_with_early_flush(output_file, buffer)
                 else:
-                    file_name = f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin"
-                    _stream_file_with_early_flush(os.path.join(db_path, "overflow_words", file_name), output_file)
+                    _write_with_early_flush(output_file, _overflow_file(db_path, word))
                 return
             arrays = _load_word_arrays(db_path, txn, words, overflow_words)
             if not arrays:
