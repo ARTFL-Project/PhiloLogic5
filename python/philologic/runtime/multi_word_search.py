@@ -506,22 +506,30 @@ def _past_doc(addresses, lengths, cursors, heaps, state, g, base, n_forms):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc):
+def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc, corpus_rows, depth_starts, in_part):
     """The hits in doc of group g (whose forms have the slots of heaps from base; doc is its next document), moving its
     forms past them: the index's own if only one form has some there, else those of all, sorted by byte offset, form
-    after form on ties (as a stable sort of them form after form: each form's are in order already)."""
+    after form on ties (as a stable sort of them form after form: each form's are in order already). With in_part,
+    only those within the corpus objects corpus_rows (see _in_corpus): each form's, before they are merged."""
     n_forms, total = _doc_forms(addresses, lengths, cursors, heaps, state, g, base, doc)
     if n_forms == 1:
         f, end = heaps[2, base], heaps[3, base]
         hits = _hits_at(addresses[f] + 36 * cursors[f], end - cursors[f])
+        if in_part:
+            hits = _in_corpus(hits, corpus_rows, depth_starts)
     else:
         # the hits of each form are a run: merge them two by two, the first runs straight from the index
         f = heaps[2, base]
         runs = [_hits_at(addresses[f], 0)]  # (typed by its first element)
         runs.clear()
+        total = 0
         for k in range(n_forms):
             f = heaps[2, base + k]
-            runs.append(_hits_at(addresses[f] + 36 * cursors[f], heaps[3, base + k] - cursors[f]))
+            run = _hits_at(addresses[f] + 36 * cursors[f], heaps[3, base + k] - cursors[f])
+            if in_part:
+                run = _in_corpus(run, corpus_rows, depth_starts)
+            runs.append(run)
+            total += len(run)
         merged = np.empty((total, 9), np.uint32)
         other = np.empty((total, 9), np.uint32)
         bounds = np.empty(len(runs) + 1, np.int64)
@@ -737,9 +745,10 @@ def _one_group_docs(addresses, lengths, group_start, cursors, heaps, state, rare
         if doc < 0:
             return out, n_out, True
         state[0] = doc + 1
-        hits = _group_doc_hits(addresses, lengths, cursors, heaps, state, 0, group_start[0], doc)
-        if len(corpus_rows) and not _whole_doc(doc, whole_docs):
-            hits = _in_corpus(hits, corpus_rows, depth_starts)
+        in_part = len(corpus_rows) > 0 and not _whole_doc(doc, whole_docs)
+        hits = _group_doc_hits(
+            addresses, lengths, cursors, heaps, state, 0, group_start[0], doc, corpus_rows, depth_starts, in_part
+        )
         if hits.shape[0]:
             out, n_out = _append(out, n_out, hits)
             if n_out >= want:
@@ -762,11 +771,13 @@ def _two_groups_docs(addresses, lengths, group_start, cursors, heaps, state, rar
             if doc < 0:
                 return out, n_out, True, first, second
             state[0] = doc + 1
-            first = _group_doc_hits(addresses, lengths, cursors, heaps, state, 0, group_start[0], doc)
-            second = _group_doc_hits(addresses, lengths, cursors, heaps, state, 1, group_start[1], doc)
-            if len(corpus_rows) and not _whole_doc(doc, whole_docs):
-                first = _in_corpus(first, corpus_rows, depth_starts)
-                second = _in_corpus(second, corpus_rows, depth_starts)
+            in_part = len(corpus_rows) > 0 and not _whole_doc(doc, whole_docs)
+            first = _group_doc_hits(
+                addresses, lengths, cursors, heaps, state, 0, group_start[0], doc, corpus_rows, depth_starts, in_part
+            )
+            second = _group_doc_hits(
+                addresses, lengths, cursors, heaps, state, 1, group_start[1], doc, corpus_rows, depth_starts, in_part
+            )
             state[-1] = 0
         hits, next_part = _cooc_match_doc_two_groups(
             first, second, cooc_slice, cooc_order, max_distance, exact_distance, dedup, state[-1], len(out) - n_out
@@ -796,13 +807,23 @@ def _n_groups_docs(addresses, lengths, group_start, cursors, heaps, state, rare,
             if doc < 0:
                 return out, n_out, True, common, sizes
             state[0] = doc + 1
+            in_part = len(corpus_rows) > 0 and not _whole_doc(doc, whole_docs)
             group_hits = [
-                _group_doc_hits(addresses, lengths, cursors, heaps, state, g, group_start[g], doc)
+                _group_doc_hits(
+                    addresses,
+                    lengths,
+                    cursors,
+                    heaps,
+                    state,
+                    g,
+                    group_start[g],
+                    doc,
+                    corpus_rows,
+                    depth_starts,
+                    in_part,
+                )
                 for g in range(n_groups)
             ]
-            if len(corpus_rows) and not _whole_doc(doc, whole_docs):
-                for g in range(n_groups):
-                    group_hits[g] = _in_corpus(group_hits[g], corpus_rows, depth_starts)
             common, _, sizes, _ = _common_sentence_hits(group_hits, cooc_slice)
             state[-1] = 0
         n_sentences = sizes.shape[1]
@@ -834,7 +855,7 @@ def _phrase_docs(addresses, lengths, group_start, cursors, heaps, state, rare, c
 
     The rarest group's hits in a document are gone through; those of the others are only looked in, so they are
     looked in form by form, in the index, rather than merged (which copies all of them). Not in documents only part
-    of which is in the corpus: each group's hits there are merged, then those in it kept."""
+    of which is in the corpus: each group's hits there are those in it, merged (see _group_doc_hits)."""
     n_groups = len(group_start) - 1
     out_cols = 9 + 2 * (n_groups - 1)
     n_out = 0
@@ -847,15 +868,15 @@ def _phrase_docs(addresses, lengths, group_start, cursors, heaps, state, rare, c
         if doc < 0:
             return out, n_out, True
         state[0] = doc + 1
-        in_part = len(corpus_rows) and not _whole_doc(doc, whole_docs)
+        in_part = len(corpus_rows) > 0 and not _whole_doc(doc, whole_docs)
         kept.clear()
         for g in range(n_groups):
             group_runs[g + 1] = group_runs[g]
             base = group_start[g]
             if g == rare or in_part:
-                doc_hits = _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc)
-                if in_part:
-                    doc_hits = _in_corpus(doc_hits, corpus_rows, depth_starts)
+                doc_hits = _group_doc_hits(
+                    addresses, lengths, cursors, heaps, state, g, base, doc, corpus_rows, depth_starts, in_part
+                )
                 kept.append(doc_hits)
                 runs[0, group_runs[g + 1]] = doc_hits.ctypes.data
                 runs[1, group_runs[g + 1]] = len(doc_hits)

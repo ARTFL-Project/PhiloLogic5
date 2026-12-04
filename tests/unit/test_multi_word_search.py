@@ -289,6 +289,39 @@ def test_forms_of_a_word_in_order():
 
 
 @pytest.mark.unit
+def test_forms_of_a_word_in_a_corpus_of_divisions():
+    """The hits of the forms of a word within the divisions of a corpus (some documents whole, others in part): those
+    of all, sorted stably by document and byte offset, then kept to those within them"""
+    rng = np.random.default_rng(8)
+    for _ in range(200):
+        arrays = []
+        for form in range(int(rng.integers(1, 12))):
+            n = int(rng.integers(1, 60))
+            hits = np.zeros((n, 9), np.uint32)
+            hits[:, 0] = rng.integers(1, 8, n)
+            hits[:, 8] = rng.integers(0, 80, n)
+            hits[:, 1] = hits[:, 8] // 20 + 1  # (divisions in text order)
+            hits[:, 2] = hits[:, 8] % 20 // 5 + 1
+            hits[:, 3:6] = 1
+            hits[:, 7] = form
+            arrays.append(hits[np.lexsort((hits[:, 8], hits[:, 0]))])
+        objects = np.zeros((int(rng.integers(1, 15)), 7), np.uint32)
+        objects[:, 0] = rng.integers(1, 8, len(objects))
+        for row in objects:
+            depth = int(rng.integers(1, 4))
+            row[1:depth] = rng.integers(1, 5, depth - 1)
+        corpus = np.unique(objects, axis=0)
+        depths = np.argmax(np.pad(corpus, ((0, 0), (0, 1))) == 0, axis=1)
+        out = io.BytesIO()
+        _search_docs(out, _one_group_docs, _Forms([arrays]), corpus, 9)
+        found = np.frombuffer(out.getvalue(), np.uint32).reshape(-1, 9)
+        every = np.concatenate(arrays)
+        every = every[np.lexsort((every[:, 8], every[:, 0]))]
+        within = [any((hit[:d] == row[:d]).all() for row, d in zip(corpus, depths)) for hit in every]
+        assert np.array_equal(found, every[np.array(within, dtype=bool)])
+
+
+@pytest.mark.unit
 def test_hits_in_a_corpus():
     """The hits of a document within the objects of a corpus (of any depth, nested, of other documents too): those with
     the first d ids of an object of depth d, in order"""
