@@ -4,6 +4,7 @@ import hashlib
 import os
 import sys
 import threading
+import time
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 
@@ -26,107 +27,6 @@ from philologic.runtime import HitList
 from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
-
-
-@numba.jit(nopython=True, cache=True, nogil=True)
-def _merge_two_sorted_arrays(arr1, arr2):
-    """Merge two sorted hit arrays using two-way merge (O(n)).
-
-    Arrays must be sorted by (doc_id, byte_offset) where doc_id is column 0
-    and byte_offset is column 8.
-    """
-    n1, n2 = len(arr1), len(arr2)
-    result = np.empty((n1 + n2, 9), dtype=np.uint32)
-
-    i, j, k = 0, 0, 0
-    while i < n1 and j < n2:
-        # Compare (doc_id, byte_offset)
-        doc1, byte1 = arr1[i, 0], arr1[i, 8]
-        doc2, byte2 = arr2[j, 0], arr2[j, 8]
-
-        if doc1 < doc2 or (doc1 == doc2 and byte1 <= byte2):
-            result[k] = arr1[i]
-            i += 1
-        else:
-            result[k] = arr2[j]
-            j += 1
-        k += 1
-
-    # Copy remaining elements
-    while i < n1:
-        result[k] = arr1[i]
-        i += 1
-        k += 1
-    while j < n2:
-        result[k] = arr2[j]
-        j += 1
-        k += 1
-
-    return result
-
-
-def _kway_merge_sorted_arrays(arrays):
-    """K-way merge of sorted hit arrays using repeated two-way merges.
-
-    Sorts arrays by size so small arrays merge first, ensuring the largest
-    array is only touched once in the final merge step.
-    """
-    if len(arrays) == 0:
-        return np.empty((0, 9), dtype=np.uint32)
-    if len(arrays) == 1:
-        return np.ascontiguousarray(arrays[0])
-    if len(arrays) == 2:
-        return _merge_two_sorted_arrays(
-            np.ascontiguousarray(arrays[0]),
-            np.ascontiguousarray(arrays[1])
-        )
-
-    # Sort by size so small arrays merge first. The largest array
-    # is only touched once in the final merge.
-    arrays = sorted(arrays, key=len)
-
-    while len(arrays) > 1:
-        merged = []
-        for i in range(0, len(arrays), 2):
-            if i + 1 < len(arrays):
-                merged.append(_merge_two_sorted_arrays(
-                    np.ascontiguousarray(arrays[i]),
-                    np.ascontiguousarray(arrays[i + 1])
-                ))
-            else:
-                merged.append(arrays[i])
-        arrays = merged
-
-    return arrays[0]
-
-
-def _load_word_group_hits(db_path, txn, words, overflow_words):
-    """Load and merge hits for a word group (handles OR within group).
-
-    Uses np.frombuffer to create views into LMDB buffers without copying.
-    IMPORTANT: The returned array is only valid while the transaction is open.
-
-    Args:
-        db_path: Path to the database
-        txn: LMDB transaction (must remain open while using returned array)
-        words: List of words in the group
-        overflow_words: Set of overflow words
-
-    Returns:
-        Numpy array view of hits, sorted by (doc_id, byte_offset)
-    """
-    arrays = _load_word_arrays(db_path, txn, words, overflow_words)
-
-    if not arrays:
-        return np.empty((0, 9), dtype=np.uint32)
-
-    if len(arrays) == 1:
-        return arrays[0]
-
-    # Use k-way merge instead of concatenate+sort
-    # This is O(n log k) instead of O(n log n) where k is number of word variants
-    # and n is total hits. Since k is typically small (2-10), this is much faster.
-    return _kway_merge_sorted_arrays(arrays)
 
 
 def _load_word_arrays(db_path, txn, words, overflow_words):
@@ -194,23 +94,11 @@ def _partial_merge_first_n(arrays, n):
     return first_n, remaining
 
 
-def _find_doc_boundaries(hits):
-    """Find start indices for each document in sorted hits array.
-
-    Returns: (unique_doc_ids, start_indices) where start_indices[i] is the
-    start index for unique_doc_ids[i], with an implicit end at len(hits).
-    """
-    if len(hits) == 0:
-        return np.array([], dtype=np.uint32), np.array([0], dtype=np.int64)
-
-    doc_ids = hits[:, 0]
-    # Find where doc_id changes
-    changes = np.where(doc_ids[1:] != doc_ids[:-1])[0] + 1
-    starts = np.concatenate([[0], changes])
-    unique_docs = doc_ids[starts]
-    # Add end index
-    starts = np.concatenate([starts, [len(hits)]])
-    return unique_docs, starts
+def merge_order(arrays):
+    """The forms of a word (their hit arrays) in the order whose hits come first among those at the same byte offset
+    (the words a contraction is split into): as merging them two by two did, two in their order, more from the
+    shortest."""
+    return arrays if len(arrays) <= 2 else sorted(arrays, key=len)
 
 
 def __filter_philo_ids_on_void(corpus_philo_ids, philo_ids):
@@ -327,47 +215,37 @@ def _stream_file_with_early_flush(source_path, output_file):
 
 
 def search_word(db_path, hitlist_filename, overflow_words, corpus=None):
-    """Search for a single word in the database."""
+    """Search for a single word: the words of the .terms file, the forms of the term (as the index has them, each in
+    index order). The hits of one form are written as the index has them; those of several, or only those in the
+    metadata corpus, document after document, by byte offset in each (see merge_order for those at the same one)."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
     with lmdb_env(f"{db_path}/words.lmdb") as env:
-        if len(words) == 1:
-            with env.begin(buffers=True) as txn, open(hitlist_filename, "wb") as output_file:
+        with env.begin(buffers=True) as txn, open(hitlist_filename, "wb") as output_file:
+            if len(words) == 1 and corpus is None:
                 word = words[0]
-                if corpus is None:
-                    if word not in overflow_words:
-                        buffer = txn.get(word.encode("utf8"))
-                        if buffer is not None:
-                            _write_with_early_flush(output_file, buffer)
-                    else:
-                        file_path = os.path.join(db_path, "overflow_words", f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin")
-                        _stream_file_with_early_flush(file_path, output_file)
+                if word not in overflow_words:
+                    buffer = txn.get(word.encode("utf8"))
+                    if buffer is not None:
+                        _write_with_early_flush(output_file, buffer)
                 else:
-                    word_array = get_word_array(txn, word, overflow_words, db_path)
-                    filtered_philo_ids = filter_philo_ids(
-                        corpus,
-                        word_array,
-                    )
-                    _write_with_early_flush(output_file, filtered_philo_ids.tobytes())
-        else:
-            with env.begin(buffers=True) as txn, open(hitlist_filename, "wb") as output_file:
-                arrays = _load_word_arrays(db_path, txn, words, overflow_words)
-                if not arrays:
-                    pass
-                elif corpus is None:
-                    # Phase 1: flush first 100 hits immediately via partial merge
-                    early_hits, remaining = _partial_merge_first_n(arrays, 100)
-                    output_file.write(early_hits.tobytes())
-                    output_file.flush()
-                    # Phase 2: full merge of remaining hits
-                    remaining = [r for r in remaining if len(r) > 0]
-                    if remaining:
-                        rest = _kway_merge_sorted_arrays(remaining)
-                        output_file.write(rest.tobytes())
-                else:
-                    merged = _kway_merge_sorted_arrays(arrays) if len(arrays) > 1 else arrays[0]
-                    merged = filter_philo_ids(corpus, merged)
-                    _write_with_early_flush(output_file, merged.tobytes())
+                    file_name = f"{hashlib.sha256(word.encode('utf8')).hexdigest()}.bin"
+                    _stream_file_with_early_flush(os.path.join(db_path, "overflow_words", file_name), output_file)
+                return
+            arrays = _load_word_arrays(db_path, txn, words, overflow_words)
+            if not arrays:
+                return
+            from philologic.runtime.multi_word_search import search_forms  # (it imports this module)
+
+            if corpus is None:
+                # the first hits at once (those of the forms in their order first at the same byte offset)
+                first, rest = _partial_merge_first_n(arrays, EARLY_FLUSH_HITS)
+                output_file.write(first.tobytes())
+                output_file.flush()
+                time.sleep(0)  # (the GIL to a reader waiting for them)
+                arrays = [hits for hits in rest if len(hits) > 0]
+            if arrays:
+                search_forms(output_file, merge_order(arrays), corpus)
 
 
 def get_word_array(txn, word, overflow_words, db_path):
@@ -421,14 +299,25 @@ def rewrite_terms_file(db, qs, filename):
     write_terms_file(filename, split, frequency_file, db.locals.ascii_conversion, db.locals["lowercase_index"])
 
 
+# The searches of co-occurrences: whether they are in query order, at exactly the distance, and in a text object
+# (rather than within the distance)
+COOCCURRENCE_METHODS = {
+    "phrase_unordered": (False, False, False),
+    "proxy_ordered": (True, False, False),
+    "proxy_unordered": (False, False, False),
+    "exact_cooc_ordered": (True, True, False),
+    "exact_cooc_unordered": (False, True, False),
+    "sentence_ordered": (True, False, True),
+    "sentence_unordered": (False, False, True),
+}
+
+
 def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index,
                 method, method_arg, overflow_words, object_level, corpus, lock, phrases=None):
     """Run search in a background thread. Always finishes the hitlist: as failed if the search raises. phrases are
     the number of groups of split each term of the query is (see phrase_lengths)."""
-    # Lazy imports to avoid circular dependency with multi_word_search
-    from philologic.runtime.multi_word_search import (
-        search_phrase, search_within_word_span, search_within_text_object,
-    )
+    # (multi_word_search imports this module)
+    from philologic.runtime.multi_word_search import search_cooccurrences, search_phrase
 
     try:
         write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index)
@@ -444,33 +333,11 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
             search_word(db_path, filename, overflow_words, corpus=corpus)
         elif method == "phrase_ordered":
             search_phrase(db_path, filename, overflow_words, corpus=corpus)
-        elif method == "phrase_unordered":
-            search_within_word_span(
-                db_path, filename, overflow_words, span, False, False, corpus=corpus, phrases=phrases
-            )
-        elif method == "proxy_ordered":
-            search_within_word_span(
-                db_path, filename, overflow_words, span, True, False, corpus=corpus, phrases=phrases
-            )
-        elif method == "proxy_unordered":
-            search_within_word_span(
-                db_path, filename, overflow_words, span, False, False, corpus=corpus, phrases=phrases
-            )
-        elif method == "exact_cooc_ordered":
-            search_within_word_span(
-                db_path, filename, overflow_words, span, True, True, corpus=corpus, phrases=phrases
-            )
-        elif method == "exact_cooc_unordered":
-            search_within_word_span(
-                db_path, filename, overflow_words, span, False, True, corpus=corpus, phrases=phrases
-            )
-        elif method == "sentence_ordered":
-            search_within_text_object(
-                db_path, filename, overflow_words, object_level, True, corpus=corpus, phrases=phrases
-            )
-        elif method == "sentence_unordered":
-            search_within_text_object(
-                db_path, filename, overflow_words, object_level, False, corpus=corpus, phrases=phrases
+        elif method in COOCCURRENCE_METHODS:
+            ordered, exact, in_object = COOCCURRENCE_METHODS[method]
+            search_cooccurrences(
+                db_path, filename, overflow_words, ordered, corpus=corpus, level=object_level if in_object else None,
+                max_distance=0 if in_object else span, exact_distance=exact, phrases=phrases
             )
     except BaseException:
         # What it holds is not the result: don't let it pass for one, and have the next request search again

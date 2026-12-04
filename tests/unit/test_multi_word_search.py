@@ -1,6 +1,7 @@
 """Unit tests for the co-occurrence kernels of multi_word_search: each hit once, against a brute-force reference, and
 in reasonable time for sentences with hundreds of hits of each group (a few such made searches time out)."""
 
+import io
 import itertools
 import sys
 import time
@@ -9,18 +10,30 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from numba.typed import List
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 import philologic.runtime.Query  # noqa: F401 (sets the Numba cache directory)
 from philologic.runtime.multi_word_search import (
+    _Forms,
     _common_sentence_hits,
     _cooc_match_doc_two_groups,
     _groups_overlap,
-    _in_text_order,
-    _match_n_groups,
+    _one_group_docs,
+    _process_n_groups_numba,
+    _search_docs,
+    _text_order,
 )
+
+
+def match_n_groups(hits, ordered, max_distance, exact, dedup):
+    """The hits of a search of N groups in one document, as _n_groups_docs finds them (before putting them in text
+    order)."""
+    common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+    return _process_n_groups_numba(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None,
+                                   0, dedup)
 
 
 def make_hits(sentences, words):
@@ -61,8 +74,8 @@ def search_rows(sentences, groups, ordered, max_distance=0, exact=False):
     if len(groups) == 2:
         rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
     else:
-        rows = _match_n_groups(hits, 6, ordered, max_distance, exact, None, 0, dedup)
-    return _in_text_order(rows)
+        rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
+    return _text_order(rows, 6)
 
 
 def search(sentences, groups, ordered, max_distance=0, exact=False):
@@ -71,7 +84,7 @@ def search(sentences, groups, ordered, max_distance=0, exact=False):
     if len(groups) == 2:
         rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup)
     else:
-        rows = _match_n_groups(hits, 6, ordered, max_distance, exact, None, 0, dedup)
+        rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
     return positions(rows, len(groups))
 
 
@@ -144,18 +157,60 @@ class TestTextOrder:
         """Their ids were sorted by their bytes, little-endian: 256 (00 01 00 00) came before 255 (ff 00 00 00)."""
         sentences = [["a", "b"]] * 300
         hits = [make_hits(sentences, {w}) for w in "ab"] + [make_hits(sentences, {"a", "b"})]
-        sizes = np.array([len(h) for h in hits], dtype=np.int64)
-        offsets = np.concatenate(([0], np.cumsum(sizes)[:-1]))
-        common, common_offsets, common_sizes, n_sentences = _common_sentence_hits(
-            np.concatenate(hits), offsets, sizes, len(hits), 6
-        )
+        common, common_offsets, common_sizes, n_sentences = _common_sentence_hits(List(hits), 6)
         sentence_ids = [int(s) for s in common[: common_sizes[0].sum(), 5]]
         assert n_sentences == 300
         assert sentence_ids == sorted(sentence_ids) == list(range(1, 301))
 
     def test_sorts_only_when_needed(self):
         rows = np.array([[1, 1, 1, 1, 1, 1, 0, 2, 20, 3, 25], [1, 1, 1, 1, 1, 1, 0, 1, 10, 3, 30],
-                         [1, 1, 1, 1, 1, 2, 0, 1, 50, 2, 60], [1, 1, 1, 1, 1, 1, 0, 1, 10, 2, 20]], dtype=np.uint32)
-        assert self.byte_keys(_in_text_order(rows)) == [(10, 20), (10, 30), (20, 25), (50, 60)]
-        in_order = _in_text_order(rows)
-        assert _in_text_order(in_order) is in_order
+                         [1, 1, 1, 1, 1, 1, 0, 1, 10, 2, 20], [1, 1, 1, 1, 1, 2, 0, 1, 50, 2, 60]], dtype=np.uint32)
+        assert self.byte_keys(_text_order(rows, 6)) == [(10, 20), (10, 30), (20, 25), (50, 60)]
+        in_order = _text_order(rows, 6)
+        assert np.shares_memory(_text_order(in_order, 6), in_order)
+
+    @pytest.mark.parametrize("n_words", [2, 3, 4])
+    def test_as_a_sort_of_the_document(self, n_words):
+        """Sorted text object by text object (as the kernels make hits, object after object), hits come out as a
+        stable sort of the whole document's put them: short runs and long ones, ties included."""
+        rng = np.random.default_rng(n_words)
+        for _ in range(200):
+            blocks = []
+            for sent in range(1, int(rng.integers(1, 6)) + 1):
+                n = int(rng.choice([1, 2, 5, 16, 17, 60]))
+                rows = np.zeros((n, 9 + 2 * (n_words - 1)), dtype=np.uint32)
+                rows[:, :6] = [1, 1, 1, 1, 1, sent]
+                rows[:, 8::2] = sent * 1000 + rng.integers(0, 12, (n, n_words))  # ties likely
+                rows[:, 7] = np.arange(n)  # tells the rows of equal byte offsets apart
+                blocks.append(rows)
+            rows = np.concatenate(blocks)
+            expected = rows[np.lexsort([rows[:, c] for c in range(rows.shape[1] - 1, 7, -2)])]
+            assert np.array_equal(_text_order(rows, 6), expected)
+
+
+@pytest.mark.unit
+def test_forms_of_a_word_in_order():
+    """The hits of the forms of a word (several in a document, at the same byte offset too), document after document:
+    as a stable sort of all of them by document and byte offset, form after form; in a corpus of documents, only those
+    in them."""
+    rng = np.random.default_rng(5)
+    for _ in range(300):
+        arrays = []
+        for form in range(int(rng.integers(1, 30))):
+            n = int(rng.integers(1, 60))
+            hits = np.zeros((n, 9), np.uint32)
+            hits[:, :6] = 1
+            hits[:, 0] = rng.integers(1, 12, n)
+            hits[:, 8] = rng.integers(0, 80, n)
+            hits[:, 7] = form
+            arrays.append(hits[np.lexsort((hits[:, 8], hits[:, 0]))])
+        docs = sorted(set(rng.integers(1, 12, 4).tolist()))
+        for corpus in (None, np.array([[d, 0, 0, 0, 0, 0, 0] for d in docs], np.uint32)):
+            out = io.BytesIO()
+            _search_docs(out, _one_group_docs, _Forms([arrays]), corpus, 9)
+            found = np.frombuffer(out.getvalue(), np.uint32).reshape(-1, 9)
+            every = np.concatenate(arrays)
+            expected = every[np.lexsort((every[:, 8], every[:, 0]))]
+            if corpus is not None:
+                expected = expected[np.isin(expected[:, 0], docs)]
+            assert np.array_equal(found, expected)

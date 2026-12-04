@@ -6,6 +6,8 @@ Usage:
     gunicorn --config gunicorn.conf.py app:application
 """
 
+import traceback
+
 import falcon
 
 from middleware import (
@@ -15,6 +17,7 @@ from middleware import (
     is_database_name,
 )
 from philologic.runtime.exceptions import BadRequest, NotFound
+from philologic.runtime.multi_word_search import warm_up
 from resources.reports import ReportResource
 from resources.scripts import ScriptResource
 from resources.spa import spa_handler
@@ -99,3 +102,10 @@ def create_app():
 
 
 application = create_app()
+
+# Ready the search kernels here, before gunicorn forks the workers (preload_app): else each worker's first searches
+# wait for them. A failure leaves them to be readied by the searches, as they were.
+try:
+    warm_up()
+except Exception:  # noqa: BLE001
+    traceback.print_exc()
