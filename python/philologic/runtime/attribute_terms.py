@@ -3,7 +3,7 @@
 The collocation arrays have the properties of each word of the text, in text order (collocations/attr_<name>_ids.npy,
 see word_properties): the word of position p (from 1) of the sentence of row r of the sentence table is word
 sent_offsets[r] + p - 1. The hits of a term are made from them, the sentence table and each word's byte offset and
-page (TOKEN_BYTES, PAGE_STARTS and PAGE_IDS, which utils/compact_index.py writes from the index): what the index has
+page (TOKEN_BYTES, PAGE_STARTS and PAGE_IDS, which loadtime/word_index.py writes from the index): what the index has
 of each word. They are made a part of the documents at a time (see TermScan), in the sentences a search can find
 hits in, as the hits of a word of the index (see multi_word_search.AttributeForms).
 """

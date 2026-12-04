@@ -1,4 +1,4 @@
-"""Values of the word index made of others' (runtime/hits.py, index_hits; utils/compact_index.py,
+"""Values of the word index made of others' (runtime/hits.py, index_hits; loadtime/word_index.py,
 derive_common_values)"""
 
 import os
@@ -19,7 +19,7 @@ from philologic.runtime.hits import (
     subset,
     value_bytes,
 )
-from philologic.utils.compact_index import _values, derive_common_values, value_groups
+from philologic.loadtime.word_index import _values, derive_common_values, value_groups
 
 KEYS = np.array([(row << 24) | pos for row, pos in ((0, 1), (0, 4), (1, 2), (3, 1), (3, 7), (5, 2))], dtype=np.uint64)
 FIELDS = np.array([[0, 10 * i, 1, 1, 1 + i // 2] for i in range(len(KEYS))], dtype=np.uint32)

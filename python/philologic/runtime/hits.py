@@ -17,7 +17,7 @@ A value (an LMDB value, or an overflow file) of n hits in b blocks, little-endia
     multiple of 8 bytes. A field of a hit is read from its block's record (one cache line) and the payload.
 
 The value of a key whose hits are those of another but some (a word's hits of its most common value of an attribute:
-all its hits but those of its other values, see utils/compact_index.py) is n | 1 << 63 (uint64), the number m of the
+all its hits but those of its other values, see loadtime/word_index.py) is n | 1 << 63 (uint64), the number m of the
 other's hits it hasn't (uint64), their indexes there (m uint32, in order), zeros to a multiple of 8 bytes, then the
 other's key in UTF-8 and zeros to a multiple of 8 bytes (see derived_value). Searches read the other's hits, but those
 (see Hits, and the skips of a layout).
@@ -139,7 +139,7 @@ def is_derived(value):
 
 def derived_value(n, base, skips):
     """The value of a key whose n hits are those of the key base but those at skips (their indexes there, in order: a
-    word's hits of its most common value of an attribute, see utils/compact_index.py)"""
+    word's hits of its most common value of an attribute, see loadtime/word_index.py)"""
     skips = np.ascontiguousarray(skips, dtype=np.uint32)
     head = np.array([n | DERIVED, len(skips)], dtype=np.uint64).tobytes()
     base = base.encode("utf8")

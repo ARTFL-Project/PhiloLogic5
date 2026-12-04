@@ -20,6 +20,7 @@ from pathlib import Path
 
 import lmdb
 import lz4.frame
+import numpy as np
 import pytest
 
 # Add PhiloLogic to path
@@ -47,6 +48,7 @@ from philologic.loadtime.PostFilters import (
     lemma_and_attribute_frequencies,
     open_lz4_lines,
     word_frequencies,
+    write_collocation_arrays,
     write_lemma_counts,
     write_lemma_frequencies,
     write_unique_word_attributes,
@@ -54,6 +56,20 @@ from philologic.loadtime.PostFilters import (
     write_word_frequency_table_from_runs,
 )
 from philologic.loadtime.split_sorted import range_of, sort_key, split_sorted
+from philologic.loadtime.word_index import _values, write_sentence_tables
+from philologic.runtime.attribute_terms import PAGE_IDS, PAGE_STARTS, TOKEN_BYTES
+from philologic.runtime.hits import (
+    DIVISION_IDS,
+    DOC_SENTENCES,
+    INDEX,
+    OVERFLOW_DIR,
+    SENTENCES,
+    index_hits,
+    is_derived,
+    overflow_name,
+    rows,
+)
+from philologic.utils.compact_index import OLD_INDEX, OLD_OVERFLOW_DIR, convert
 
 
 def gnu_tools_available():
@@ -103,7 +119,8 @@ def lz4_lines(path, byte_range=None):
 
 
 class Corpus:
-    """Documents with the words and lemmas files a parse writes: word\\t{word}\\t{philo_id}\\t{attributes}"""
+    """Documents with the words and lemmas files a parse writes: word\\t{word}\\t{philo_id}\\t{attributes}, and their
+    words as LoadFilters.store_words_and_philo_ids stores them. Sentences of 12 words, 4 a paragraph."""
 
     def __init__(self, documents=7, words_per_document=700, seed=5):
         rng = random.Random(seed)
@@ -117,37 +134,45 @@ class Corpus:
         weights = [1 / (rank + 1) for rank in range(len(vocabulary))]  # a few frequent words, many rare ones
         self.documents = {}
         for doc in range(1, documents + 1):
-            word_lines, lemma_lines = [], []
+            word_lines, lemma_lines, words = [], [], []
             for position in range(words_per_document):
                 word = rng.choices(vocabulary, weights)[0]
                 byte = 100 + 7 * position
+                sentence, in_sentence = divmod(position, 12)
                 philo_id = (
-                    f"{doc} {1 + position // 300} {1 + position // 100} 0 {1 + position // 40} {1 + position // 12}"
-                    f" {position + 1} {1 + position // 250} {byte}"
+                    f"{doc} {1 + position // 288} {1 + position // 96} 0 {1 + position // 48} {1 + sentence}"
+                    f" {1 + in_sentence} {byte} {1 + position // 250}"
                 )
                 attributes = {"pos": rng.choice(["NOUN", "VERB", "ADJ"]), "lemma": word.lower(), "start_byte": byte}
                 if rng.random() < 0.3:
                     attributes["gender"] = rng.choice(["fem", "masc"])
                 if rng.random() < 0.1:
                     attributes["rank"] = rng.randrange(3)  # not a string
+                word_object = {"token": word, "position": philo_id, "start_byte": byte, "end_byte": byte + 5}
+                word_object.update(philo_type="word", **{k: v for k, v in attributes.items() if k != "start_byte"})
+                words.append(json.dumps(word_object, ensure_ascii=False) + "\n")
                 attributes = json.dumps(attributes, ensure_ascii=False)
                 word_lines.append(f"word\t{word}\t{philo_id}\t{attributes}\n")
                 lemma_lines.append(f"lemma\t{word.lower()}\t{philo_id}\t{attributes}\n")
-            self.documents[f"doc{doc}"] = (word_lines, lemma_lines)
-        self.word_lines = [line for word_lines, _ in self.documents.values() for line in word_lines]
-        self.lemma_lines = [line for _, lemma_lines in self.documents.values() for line in lemma_lines]
+            self.documents[f"doc{doc}"] = (word_lines, lemma_lines, words)
+        self.word_lines = [line for word_lines, _, _ in self.documents.values() for line in word_lines]
+        self.lemma_lines = [line for _, lemma_lines, _ in self.documents.values() for line in lemma_lines]
         sort_options = shlex.split(f"{SORT_BY_WORD} {SORT_BY_ID}")
         self.sort_options = sort_options
         # What the merges write: all lines sorted as each words file is (see LoadFilters.generate_words_sorted)
         self.sorted_words = gnu_sort("".join(self.word_lines).encode("utf-8"), *sort_options)
         self.sorted_lemmas = gnu_sort("".join(self.lemma_lines).encode("utf-8"), *sort_options)
 
-    def write_files(self, workdir):
-        """Write the sorted words file and the lemmas file of each document, as parse_text leaves them"""
-        for name, (word_lines, lemma_lines) in self.documents.items():
+    def write_files(self, workdir, destination):
+        """Write the sorted words file and the lemmas file of each document, as parse_text leaves them, and its words
+        in destination/words_and_philo_ids"""
+        (destination / "words_and_philo_ids").mkdir()
+        for doc, (name, (word_lines, lemma_lines, words)) in enumerate(self.documents.items(), 1):
             sorted_words = gnu_sort("".join(word_lines).encode("utf-8"), *self.sort_options)
             (workdir / f"{name}.words.sorted.lz4").write_bytes(lz4.frame.compress(sorted_words))
             (workdir / f"{name}.raw.lemma.lz4").write_bytes(lz4.frame.compress("".join(lemma_lines).encode("utf-8")))
+            words_file = destination / "words_and_philo_ids" / f"{doc}.lz4"
+            words_file.write_bytes(lz4.frame.compress("".join(words).encode("utf-8")))
 
     def sample(self, lines):
         """Sort keys of one line out of 37: more than count_and_sample_lines would take from such small files"""
@@ -176,7 +201,7 @@ def build(root, corpus, ranges, file_num=1000, precomputed=True):
     workdir, destination = root / "workdir", root / "data"
     workdir.mkdir(parents=True)
     destination.mkdir()
-    corpus.write_files(workdir)
+    corpus.write_files(workdir, destination)
     loader = make_loader(workdir, destination)
     if ranges:
         loader.word_sample, loader.lemma_sample = corpus.sample(corpus.word_lines), corpus.sample(corpus.lemma_lines)
@@ -387,11 +412,13 @@ class TestBuildByRanges:
 
     @pytest.mark.parametrize("name", ["whole", "ranges", "ranges_batches"])
     def test_index(self, builds, name):
-        for database in ("words.lmdb", "lemmas.lmdb"):
+        for database in (INDEX, "lemmas.lmdb"):
             expected = lmdb_items(Path(builds["reference"].destination) / database)
             assert expected and lmdb_items(Path(builds[name].destination) / database) == expected
+        reference = directory_files(Path(builds["reference"].destination) / OVERFLOW_DIR)
+        assert directory_files(Path(builds[name].destination) / OVERFLOW_DIR) == reference
         assert builds[name].has_attributes is True
-        assert builds[name].all_word_attribute_names[3] == builds["reference"].all_word_attribute_names[3]
+        assert builds[name].word_attributes == ["gender", "lemma", "pos", "rank"]  # (start_byte is left out)
         assert builds[name].overflow_words == builds["reference"].overflow_words
 
     @pytest.mark.parametrize("name", ["whole", "ranges", "ranges_batches"])
@@ -434,7 +461,8 @@ def directory_files(path):
 class TestIndexPartsByRanges:
     """Index parts of each range merged by merge_indexes, compared with a single part, with overflow files"""
 
-    def index_by_ranges(self, tmp_path, function, sorted_file, ranges, *args):
+    def index_by_ranges(self, tmp_path, function, sorted_file, ranges, loader, *args):
+        args = ((loader.destination, loader.workdir), *args)  # (the tables the hits are encoded with)
         whole = function(sorted_file, str(tmp_path / "whole.lmdb"), str(tmp_path / "whole_overflow"), *args)
         parts = [
             function(sorted_file, str(tmp_path / f"part.{i}.lmdb"), str(tmp_path / "parts_overflow"), *args, byte_range)
@@ -455,10 +483,11 @@ class TestIndexPartsByRanges:
         loader = builds["ranges"]
         words_file = f"{loader.workdir}/all_words_sorted.lz4"
         whole, parts = self.index_by_ranges(
-            tmp_path, index_words, words_file, loader.word_ranges, False, SKIPPED_ATTRIBUTES, 50
+            tmp_path, index_words, words_file, loader.word_ranges, loader, False, SKIPPED_ATTRIBUTES, 50
         )
-        count, overflow_keys, has_attributes, runs = whole
+        count, overflow_keys, has_attributes, runs, sorted_keys = whole
         assert overflow_keys  # some words overflowed
+        assert not sorted_keys and not any(part[4] for part in parts)
         assert sum(part[0] for part in parts) == count
         assert sum((part[1] for part in parts), []) == overflow_keys
         assert has_attributes is True and all(part[2] for part in parts)
@@ -469,8 +498,8 @@ class TestIndexPartsByRanges:
     def test_lemmas(self, builds, tmp_path):
         loader = builds["ranges"]
         lemmas_file = f"{loader.workdir}/all_lemmas_sorted.lz4"
-        (count, overflow_keys), parts = self.index_by_ranges(
-            tmp_path, index_lemmas, lemmas_file, loader.lemma_ranges, 50
+        (count, overflow_keys, _), parts = self.index_by_ranges(
+            tmp_path, index_lemmas, lemmas_file, loader.lemma_ranges, loader, 50
         )
         assert overflow_keys
         assert sum(part[0] for part in parts) == count
@@ -483,11 +512,58 @@ class TestIndexPartsByRanges:
         sorted_file = f"{loader.workdir}/all_{file_type}_sorted.lz4"
         ranges = loader.word_ranges if file_type == "words" else loader.lemma_ranges
         whole, parts = self.index_by_ranges(
-            tmp_path, index_word_attributes, sorted_file, ranges, prefix, SKIPPED_ATTRIBUTES, 50, True
+            tmp_path, index_word_attributes, sorted_file, ranges, loader, prefix, SKIPPED_ATTRIBUTES, 50
         )
         assert sum(part[0] for part in parts) == whole[0]
         assert sum((part[1] for part in parts), []) == whole[1]
-        assert set().union(*(part[2] for part in parts)) == whole[2] == {"pos", "lemma", "start_byte", "gender", "rank"}
+
+
+class TestConverter:
+    """The converter of the indexes of databases loaded before (utils/compact_index.py) writes the index the loader
+    writes, from the old index of the same database: the hitlist rows of each key, 36 bytes a hit"""
+
+    def test_index_of_the_loader(self, builds, tmp_path):
+        data, converted = Path(builds["ranges"].destination), tmp_path / "converted"
+        shutil.copytree(data, converted, ignore=shutil.ignore_patterns(INDEX, OVERFLOW_DIR))
+        for name in (DOC_SENTENCES, DIVISION_IDS, TOKEN_BYTES, PAGE_STARTS, PAGE_IDS):
+            (converted / name).unlink()
+        division_ids = np.load(data / DIVISION_IDS)
+        items = dict(lmdb_items(data / INDEX))
+        assert not builds["ranges"].overflow_words
+        # In files of their own in the old index (as if they had overflowed): the most frequent words, a lemma, and one
+        # of their keys whose hits are made of others' (all of a word's hits of a lemma: word:lemma:x)
+        words = sorted(
+            (key for key in items if b":" not in key), key=lambda key: -int.from_bytes(items[key][:8], "little")
+        )
+        derived = [key for key in items if is_derived(items[key])]
+        assert derived
+        overflow_words = {
+            words[0].decode(),
+            words[1].decode(),
+            f"lemma:{words[0].decode().lower()}",
+            derived[0].decode(),
+        }
+        assert all(key.encode() in items for key in overflow_words)
+        (converted / OLD_OVERFLOW_DIR).mkdir()
+        old_env = lmdb.open(str(converted / OLD_INDEX), map_size=1 << 30)
+        with _values(str(data / INDEX), str(data / OVERFLOW_DIR), set()) as value_of:
+            with old_env.begin(write=True) as txn:
+                for key in items:
+                    old_value = rows(index_hits(value_of, key.decode()), division_ids).tobytes()
+                    if key.decode() in overflow_words:
+                        (converted / OLD_OVERFLOW_DIR / overflow_name(key.decode())).write_bytes(old_value)
+                    else:
+                        txn.put(key, old_value)
+        old_env.close()
+        convert(str(converted), 2, overflow_words)
+        assert lmdb_items(converted / INDEX) == [
+            item for item in items.items() if item[0].decode() not in overflow_words
+        ]
+        assert directory_files(converted / OVERFLOW_DIR) == {
+            overflow_name(key): items[key.encode()] for key in overflow_words
+        }
+        for name in (DOC_SENTENCES, DIVISION_IDS, TOKEN_BYTES, PAGE_STARTS, PAGE_IDS):
+            assert (converted / name).read_bytes() == (data / name).read_bytes(), name
 
 
 def word_of(line):
@@ -556,6 +632,13 @@ class TestAttributesLeftOut:
         (tmp_path / "overflow").mkdir()
         return str(tmp_path / "words.lz4")
 
+    def tables_at(self, tmp_path):
+        """The tables of the hits of sorted_words' sentence (see word_index.encoding_tables)"""
+        (tmp_path / "collocations").mkdir()
+        np.save(tmp_path / SENTENCES, np.array([[1, 1, 1, 0, 1, 1]], dtype=np.uint32))
+        write_sentence_tables(str(tmp_path), str(tmp_path))
+        return str(tmp_path), str(tmp_path)
+
     def test_left_out(self, tmp_path):
         words = self.sorted_words(
             tmp_path,
@@ -568,21 +651,83 @@ class TestAttributesLeftOut:
                 "sameAs": f"#w{n + 1}",
             },
         )
-        _, _, names = index_word_attributes(
-            words, str(tmp_path / "index.lmdb"), str(tmp_path / "overflow"), "", SKIPPED_ATTRIBUTES, 50, True
+        index_word_attributes(
+            words,
+            str(tmp_path / "index.lmdb"),
+            str(tmp_path / "overflow"),
+            self.tables_at(tmp_path),
+            "",
+            SKIPPED_ATTRIBUTES,
+            50,
         )
         assert [key for key, _ in lmdb_items(tmp_path / "index.lmdb")] == [b"chien:pos:NOUN"]
-        assert "ent_type" not in names  # no word has a value of it: no collocation arrays either
         write_unique_word_attributes(words, str(tmp_path / "attributes"), "", SKIPPED_ATTRIBUTES)
         assert (tmp_path / "attributes").read_text() == "chien:pos:NOUN\n"
 
     def test_no_attributes(self, tmp_path):
         """Words with identifiers and empty values only have no word attributes"""
         words = self.sorted_words(tmp_path, lambda word, n: {"ent_type": "", "xml_id": f"w{n}", "start_byte": n})
-        _, _, has_attributes, _ = index_words(
-            words, str(tmp_path / "index.lmdb"), str(tmp_path / "overflow"), False, SKIPPED_ATTRIBUTES, 50
+        _, _, has_attributes, _, _ = index_words(
+            words,
+            str(tmp_path / "index.lmdb"),
+            str(tmp_path / "overflow"),
+            self.tables_at(tmp_path),
+            False,
+            SKIPPED_ATTRIBUTES,
+            50,
         )
         assert has_attributes is False
+
+
+class TestCollocationAttributes:
+    """The attributes of words the collocation arrays find (as the loader has them write their arrays, before the
+    index: see Loader.build_inverted_index), and their arrays: those they have when they're named"""
+
+    SKIP = (set(SKIPPED_ATTRIBUTES) - {"lemma"}) | {"token", "position", "philo_type"}
+
+    def arrays(self, destination, files, word_attributes, skip=None):
+        """The attributes and the arrays (.npy files, as lists) of the collocation arrays of the words of files"""
+        (destination / "words_and_philo_ids").mkdir(parents=True)
+        for doc, words in enumerate(files, 1):
+            lines = [
+                json.dumps(
+                    {"token": token, "position": f"{doc} 1 1 0 1 {1 + n // 2} {1 + n % 2} {n} 1", "philo_type": "word"}
+                    | attributes
+                )
+                + "\n"
+                for n, (token, attributes) in enumerate(words)
+            ]
+            words_file = destination / "words_and_philo_ids" / f"{doc}.lz4"
+            words_file.write_bytes(lz4.frame.compress("".join(lines).encode("utf-8")))
+
+        class LoaderShim:
+            pass
+
+        LoaderShim.destination, LoaderShim.word_attributes, LoaderShim.cores = str(destination), word_attributes, 1
+        found = write_collocation_arrays(LoaderShim, str(destination / "collocations"), skip)
+        files = sorted((destination / "collocations").glob("*.npy"))
+        return found, {path.name: np.load(path, allow_pickle=True).tolist() for path in files}
+
+    def test_found_as_named(self, tmp_path):
+        """Attributes first found in a later file (pos), or after a file's first word (gender); none without a value
+        (ent_type)"""
+        files = [
+            [("le", {"lemma": "le"}), ("chat", {"lemma": "chat", "gender": "masc", "ent_type": ""})],
+            [("dort", {"lemma": "dormir", "pos": "VERB"}), ("il", {"lemma": "il"}), ("ici", {"pos": "ADV"})],
+            [("x", {"ent_type": ""})],
+        ]
+        found, arrays = self.arrays(tmp_path / "found", files, [], self.SKIP)
+        assert found == ["gender", "lemma", "pos"]
+        named, expected = self.arrays(tmp_path / "named", files, ["gender", "lemma", "pos"])
+        assert named == found and "attr_pos_ids.npy" in expected
+        assert arrays == expected
+
+    def test_lemma_alone(self, tmp_path):
+        """Words whose only attribute is their lemma have none, as for the loader, but for a lemma named"""
+        files = [[("le", {"lemma": "le"}), ("chat", {"lemma": "chat"})]]
+        assert self.arrays(tmp_path / "found", files, [], self.SKIP)[0] == []
+        found, arrays = self.arrays(tmp_path / "lemma", files, ["lemma"], self.SKIP)
+        assert found == ["lemma"] and arrays == self.arrays(tmp_path / "named", files, ["lemma"])[1]
 
 
 class TestMergeIndexes:

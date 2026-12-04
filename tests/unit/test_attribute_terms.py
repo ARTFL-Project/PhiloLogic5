@@ -1,6 +1,6 @@
 """Terms of word properties alone (runtime/attribute_terms.py, multi_word_search.AttributeForms): what searches find
 with them is what they find with the hits of the words with those properties, as the index has them; and the words'
-byte offsets and pages they are made with (utils/compact_index.write_token_tables)."""
+byte offsets and pages they are made with (loadtime/word_index.write_token_tables)."""
 
 import hashlib
 import io
@@ -45,7 +45,7 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
 from philologic.runtime.reports.collocation import _nb_fused_count_filtered, _nb_gather_grouped  # noqa: E402
 from philologic.runtime.term_expansion import _expand_exclude_token, _expand_positive_token  # noqa: E402
 from philologic.runtime.word_properties import hits_with_properties, keys_with_properties, value_counts  # noqa: E402
-from philologic.utils.compact_index import ConversionError, write_token_tables  # noqa: E402
+from philologic.loadtime.word_index import WordIndexError, write_token_tables  # noqa: E402
 
 POS = ["N", "V", "A"]
 TAG = ["NN", "NNS", "VB", "JJ"]
@@ -227,7 +227,7 @@ def test_token_tables(tmp_path):
     with env.begin(write=True) as txn:
         txn.delete(b"w0")
     env.close()
-    with pytest.raises(ConversionError):
+    with pytest.raises(WordIndexError):
         write_token_tables(text.path, set())
     for name in ("attr_pos_ids", "attr_tag_ids"):
         os.remove(os.path.join(text.path, "collocations", f"{name}.npy"))
