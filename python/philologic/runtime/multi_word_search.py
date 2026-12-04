@@ -476,19 +476,41 @@ def _merge_by_byte(hits_a, hits_b, out, start):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc):
-    """The hits in doc of group g (whose forms have the slots of heaps from base; doc is its next document), moving its
-    forms past them: the index's own if only one form has some there, else those of all, sorted by byte offset, form
-    after form on ties (as a stable sort of them form after form: each form's are in order already)."""
+def _doc_forms(addresses, lengths, cursors, heaps, state, g, base, doc):
+    """The forms of group g (whose forms have the slots of heaps from base; doc is its next document) with hits in doc,
+    in their order: put in heaps[2] from base, and where their hits there end in heaps[3] (they start at their
+    cursor). Returns how many, and how many hits they have there. _past_doc moves them past doc."""
     size = state[2 + g]
     n_forms, total = 0, 0
-    while size > 0 and heaps[0, base] == doc:  # the forms with hits in doc, in their order
+    while size > 0 and heaps[0, base] == doc:
         f = heaps[1, base]
         size = _heap_pop(heaps, base, size)
         heaps[2, base + n_forms] = f
         heaps[3, base + n_forms] = _seek(_hits_at(addresses[f], lengths[f]), cursors[f], doc + 1)
         total += heaps[3, base + n_forms] - cursors[f]
         n_forms += 1
+    state[2 + g] = size
+    return n_forms, total
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _past_doc(addresses, lengths, cursors, heaps, state, g, base, n_forms):
+    """Move the n_forms forms of group g that _doc_forms found in a document past it"""
+    size = state[2 + g]
+    for k in range(n_forms):
+        f = heaps[2, base + k]
+        cursors[f] = heaps[3, base + k]
+        if cursors[f] < lengths[f]:
+            size = _heap_push(heaps, base, size, np.int64(_hits_at(addresses[f], lengths[f])[cursors[f], 0]), f)
+    state[2 + g] = size
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc):
+    """The hits in doc of group g (whose forms have the slots of heaps from base; doc is its next document), moving its
+    forms past them: the index's own if only one form has some there, else those of all, sorted by byte offset, form
+    after form on ties (as a stable sort of them form after form: each form's are in order already)."""
+    n_forms, total = _doc_forms(addresses, lengths, cursors, heaps, state, g, base, doc)
     if n_forms == 1:
         f, end = heaps[2, base], heaps[3, base]
         hits = _hits_at(addresses[f] + 36 * cursors[f], end - cursors[f])
@@ -526,12 +548,7 @@ def _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc):
             n_runs = n_merged
             merged, other = other, merged
         hits = merged
-    for k in range(n_forms):  # past doc
-        f = heaps[2, base + k]
-        cursors[f] = heaps[3, base + k]
-        if cursors[f] < lengths[f]:
-            size = _heap_push(heaps, base, size, np.int64(_hits_at(addresses[f], lengths[f])[cursors[f], 0]), f)
-    state[2 + g] = size
+    _past_doc(addresses, lengths, cursors, heaps, state, g, base, n_forms)
     return hits
 
 
@@ -798,23 +815,48 @@ def _n_groups_docs(addresses, lengths, group_start, cursors, heaps, state, rare,
 def _phrase_docs(addresses, lengths, group_start, cursors, heaps, state, rare, corpus_docs, whole_docs, corpus_rows,
                  depth_starts, out, want):
     """The phrases of the word groups (see _phrase_match_doc) in the documents from state[0] on, put in out (grown if
-    need be) until there are want: returns out, the number of hits in it, and whether no document is left."""
+    need be) until there are want: returns out, the number of hits in it, and whether no document is left.
+
+    The rarest group's hits in a document are gone through; those of the others are only looked in, so they are
+    looked in form by form, in the index, rather than merged (which copies all of them). Not in documents only part
+    of which is in the corpus: each group's hits there are merged, then those in it kept."""
     n_groups = len(group_start) - 1
     out_cols = 9 + 2 * (n_groups - 1)
     n_out = 0
+    n_forms = np.zeros(n_groups, np.int64)
+    runs = np.empty((2, len(addresses)), np.int64)  # (one a form at most)
+    group_runs = np.zeros(n_groups + 1, np.int64)
+    kept = [np.empty((0, 9), np.uint32)]  # the hits runs are in, if not the index's: kept until the next document
     while True:
         doc = _next_doc(addresses, lengths, group_start, cursors, heaps, state, rare, corpus_docs)
         if doc < 0:
             return out, n_out, True
         state[0] = doc + 1
-        group_hits = [
-            _group_doc_hits(addresses, lengths, cursors, heaps, state, g, group_start[g], doc)
-            for g in range(n_groups)
-        ]
-        if len(corpus_rows) and not _whole_doc(doc, whole_docs):
+        in_part = len(corpus_rows) and not _whole_doc(doc, whole_docs)
+        kept.clear()
+        for g in range(n_groups):
+            group_runs[g + 1] = group_runs[g]
+            base = group_start[g]
+            if g == rare or in_part:
+                doc_hits = _group_doc_hits(addresses, lengths, cursors, heaps, state, g, base, doc)
+                if in_part:
+                    doc_hits = _in_corpus(doc_hits, corpus_rows, depth_starts)
+                kept.append(doc_hits)
+                runs[0, group_runs[g + 1]] = doc_hits.ctypes.data
+                runs[1, group_runs[g + 1]] = len(doc_hits)
+                group_runs[g + 1] += 1
+            else:
+                n_forms[g], _ = _doc_forms(addresses, lengths, cursors, heaps, state, g, base, doc)
+                for k in range(n_forms[g]):
+                    f = heaps[2, base + k]
+                    runs[0, group_runs[g + 1]] = addresses[f] + 36 * cursors[f]
+                    runs[1, group_runs[g + 1]] = heaps[3, base + k] - cursors[f]
+                    group_runs[g + 1] += 1
+        hits = _phrase_match_doc(runs, group_runs, rare, out_cols)
+        if not in_part:
             for g in range(n_groups):
-                group_hits[g] = _in_corpus(group_hits[g], corpus_rows, depth_starts)
-        hits = _phrase_match_doc(group_hits, rare, out_cols)
+                if g != rare:
+                    _past_doc(addresses, lengths, cursors, heaps, state, g, group_start[g], n_forms[g])
         if hits.shape[0]:
             out, n_out = _append(out, n_out, hits)
             if n_out >= want:
@@ -1367,15 +1409,18 @@ def _phrase_seek(hits, start, rare_hits, r, position):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _phrase_match_doc(group_hits, rare_group_idx, out_cols):
+def _phrase_match_doc(runs, group_runs, rare_group_idx, out_cols):
     """The phrases of a document: hits of each group in a sentence, one after the other, in order.
 
-    For each hit of the rarest group (group_hits[rare_group_idx]), the position of each other group's word follows,
-    and a search of its hits (by sentence and position) finds it. A hit has the 9 columns of the first word's hit,
-    then the position and byte offset of each other's; one hit is kept of identical ones in a row (of a word under
-    several of its group's keys)."""
-    n_groups = len(group_hits)
-    rare_hits = group_hits[rare_group_idx]
+    Each group's hits in the document are in runs (their address and number), those of group g from group_runs[g] to
+    group_runs[g + 1]: the rarest group's in one, the others' in one, or one a form (whose hit of a word is the same
+    as any other's). For each hit of the rarest group, the position of each other group's word follows, and a search
+    of its hits (by sentence and position) finds it. A hit has the 9 columns of the first word's hit, then the
+    position and byte offset of each other's; one hit is kept of identical ones in a row (of a word under several of
+    its group's keys)."""
+    n_groups = len(group_runs) - 1
+    rare_run = group_runs[rare_group_idx]
+    rare_hits = _hits_at(runs[0, rare_run], runs[1, rare_run])
     n_rare = len(rare_hits)
     if n_rare == 0:
         return np.empty((0, out_cols), dtype=np.uint32)
@@ -1384,9 +1429,10 @@ def _phrase_match_doc(group_hits, rare_group_idx, out_cols):
     out_idx = 0
     prev_row = np.zeros(out_cols, dtype=np.uint32)
     have_prev = False
+    matched_runs = np.empty(n_groups, dtype=np.int64)
     matched_indices = np.empty(n_groups, dtype=np.int64)
     row = np.empty(out_cols, dtype=np.uint32)
-    cursors = np.zeros(n_groups, dtype=np.int64)
+    cursors = np.zeros(group_runs[n_groups], dtype=np.int64)  # each run's
 
     for r in range(n_rare):
         rare_pos = rare_hits[r, 7]  # word position within sentence
@@ -1397,25 +1443,34 @@ def _phrase_match_doc(group_hits, rare_group_idx, out_cols):
         all_found = True
         for g in range(n_groups):
             if g == rare_group_idx:
+                matched_runs[g] = rare_run
                 matched_indices[g] = r
                 continue
-            hits = group_hits[g]
-            # the words of later phrases come later: look from where the last phrase's was looked for
-            at = _phrase_seek(hits, cursors[g], rare_hits, r, word0_pos + g)
-            cursors[g] = at
-            if at == len(hits) or _phrase_compare(hits, at, rare_hits, r, word0_pos + g) != 0:
+            found = False
+            for k in range(group_runs[g], group_runs[g + 1]):
+                hits = _hits_at(runs[0, k], runs[1, k])
+                # the words of later phrases come later: look from where the last phrase's was looked for
+                at = _phrase_seek(hits, cursors[k], rare_hits, r, word0_pos + g)
+                cursors[k] = at
+                if at < len(hits) and _phrase_compare(hits, at, rare_hits, r, word0_pos + g) == 0:
+                    matched_runs[g] = k
+                    matched_indices[g] = at
+                    found = True
+                    break
+            if not found:
                 all_found = False
                 break
-            matched_indices[g] = at
         if not all_found:
             continue
 
-        first_hit = group_hits[0][matched_indices[0]]
+        k = matched_runs[0]
+        first_hit = _hits_at(runs[0, k], runs[1, k])[matched_indices[0]]
         for c in range(9):
             row[c] = first_hit[c]
         col = 9
         for g in range(1, n_groups):
-            hit = group_hits[g][matched_indices[g]]
+            k = matched_runs[g]
+            hit = _hits_at(runs[0, k], runs[1, k])[matched_indices[g]]
             row[col] = hit[7]  # word position
             row[col + 1] = hit[8]  # byte offset
             col += 2
