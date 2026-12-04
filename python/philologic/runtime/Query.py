@@ -57,7 +57,8 @@ def _partial_merge_first_n(arrays, n):
     """Extract the first n globally-sorted hits from k sorted arrays.
 
     Uses numpy sampling: the first n globally-sorted hits from k sorted arrays
-    must come from the first n elements of each individual array.
+    must come from the first n elements of each individual array. Those at the same place come in the order of
+    arrays.
 
     Returns (first_n_array, remaining_slices) where remaining_slices[i] is the
     unconsumed tail of arrays[i].
@@ -66,22 +67,18 @@ def _partial_merge_first_n(arrays, n):
     if not non_empty:
         return np.empty((0, 9), dtype=np.uint32), [arr[0:0] for arr in arrays]
 
-    samples, source_ids = [], []
-    for i, arr in non_empty:
-        take = min(n, len(arr))
-        samples.append(np.ascontiguousarray(arr[:take]))
-        source_ids.append(np.full(take, i, dtype=np.int64))
+    takes = [min(n, len(arr)) for _, arr in non_empty]
+    combined = np.concatenate([arr[:take] for (_, arr), take in zip(non_empty, takes)], axis=0)
+    sources = np.repeat(np.array([i for i, _ in non_empty], dtype=np.int64), takes)
 
-    combined = np.concatenate(samples, axis=0)
-    sources = np.concatenate(source_ids)
-
-    # Sort by (doc_id, byte_offset) — same key as _merge_two_sorted_arrays
-    sort_idx = np.lexsort((combined[:, 8], combined[:, 0]))
-    actual_n = min(n, len(combined))
-    first_n = np.ascontiguousarray(combined[sort_idx[:actual_n]])
+    # By (doc_id, byte_offset): the n smallest, found without sorting them all (of thousands of forms, a lot), sorted
+    key = (combined[:, 0].astype(np.uint64) << np.uint64(32)) | combined[:, 8]
+    candidates = np.flatnonzero(key <= np.partition(key, n - 1)[n - 1]) if len(key) > n else np.arange(len(key))
+    sort_idx = candidates[np.argsort(key[candidates], kind="stable")][:n]
+    first_n = np.ascontiguousarray(combined[sort_idx])
 
     # Count how many elements from each original array were consumed
-    consumed = np.bincount(sources[sort_idx[:actual_n]], minlength=len(arrays)).astype(int)
+    consumed = np.bincount(sources[sort_idx], minlength=len(arrays)).astype(int)
     remaining = [arrays[i][consumed[i]:] for i in range(len(arrays))]
 
     return first_n, remaining
