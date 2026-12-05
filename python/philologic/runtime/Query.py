@@ -16,6 +16,7 @@ from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
 from philologic.runtime.lmdb_env import lmdb_env, mapped_file
 from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
+from philologic.runtime.word_properties import hits_with_properties
 
 
 def _load_word_arrays(db_path, txn, words, overflow_words):
@@ -49,8 +50,14 @@ def _overflow_file(db_path, word):
 
 
 def _word_hits(db_path, txn, word, overflow_words):
-    """The hits of a key of the .terms file: those the index has under it. None if none."""
-    return _stored_hits(db_path, txn, word, overflow_words)
+    """The hits of a key of the .terms file: those the index has under it, or those of a word with several properties
+    (see word_properties). None if none."""
+    if ":" not in word:  # (a word alone: no properties)
+        return _stored_hits(db_path, txn, word, overflow_words)
+    hits = hits_with_properties(db_path, word, lambda key: _stored_hits(db_path, txn, key, overflow_words))
+    if hits is None:
+        return _stored_hits(db_path, txn, word, overflow_words)
+    return hits if len(hits) > 0 else None
 
 
 def _partial_merge_first_n(arrays, n):
@@ -214,7 +221,12 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
         with env.begin(buffers=True) as txn, HitList.hitlist_writer(hitlist_filename) as output_file:
             if len(words) == 1 and corpus is None and doc_order is None:
                 word = words[0]
-                if word not in overflow_words:
+                with_properties = hits_with_properties(
+                    db_path, word, lambda key: _stored_hits(db_path, txn, key, overflow_words)
+                )
+                if with_properties is not None:
+                    data = with_properties.tobytes()
+                elif word not in overflow_words:
                     data = txn.get(word.encode("utf8")) or b""
                 else:
                     data = _overflow_file(db_path, word)
@@ -247,7 +259,7 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
 
 
 def get_word_array(txn, word, overflow_words, db_path):
-    """Returns numpy array either from LMDB buffer or memmap"""
+    """Returns numpy array either from LMDB buffer or memmap, or of the hits of a word with several properties"""
     hits = _word_hits(db_path, txn, word, overflow_words)
     return np.array([], dtype="u4").reshape(-1, 9) if hits is None else hits
 
