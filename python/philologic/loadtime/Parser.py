@@ -12,6 +12,7 @@ from philologic.loadtime.OHCOVector import CompoundStack
 from philologic.utils import (convert_entities, extract_full_date,
                               extract_integer)
 from philologic.utils.choice import READINGS, choose_readings
+from philologic.utils.ligatures import ligatures_as_letters
 
 DEFAULT_TAG_TO_OBJ_MAP = {
     "div": "div",
@@ -953,6 +954,10 @@ class XMLParser:
             # Word tags: store attributes to be attached to the actual word in word_handler
             if self.current_tag == "w":
                 self.word_tag_attributes = self.get_attributes(tag)
+                if self.flatten_ligatures:  # its lemma and other properties have their ligatures as letters, as words do
+                    self.word_tag_attributes = [
+                        (name, ligatures_as_letters(value)) for name, value in self.word_tag_attributes
+                    ]
 
             # Paragraphs
             elif parag_tag.search(tag) or parag_with_attrib_tag.search(tag):
@@ -1499,6 +1504,8 @@ class XMLParser:
 
                         # The long s is an s, as its entity &s; already is
                         word = word.replace("ſ", "s")
+                        if self.flatten_ligatures:
+                            word = ligatures_as_letters(word)  # œ as oe, as its entity &oelig; already is
 
                         # Check to see if the word is longer than we want.  More than 235
                         # characters appear to cause problems in the indexer.

@@ -8,6 +8,7 @@ from typing import List, Union
 
 import regex as re
 from philologic.loadtime import OHCOVector
+from philologic.utils.ligatures import ligatures_as_letters
 from philologic.utils.page_markers import compile_page_marker_regex, page_marker_number
 
 TOKEN_REGEX = r"[\p{L}\p{M}\p{N}]+|[&\p{L};]+"
@@ -89,6 +90,7 @@ class PlainTextParser:
         self.buffers = []
 
         self.lemmas = lemmas
+        self.flatten_ligatures = parse_options.get("flatten_ligatures", True)
 
         if words_to_index:
             self.words_to_index = words_to_index
@@ -152,8 +154,10 @@ class PlainTextParser:
                     # Switch everything to lower case
                     word = word.lower()
                     last_word = word
-                    # The long s is an s, as the XML parser has it
+                    # The long s is an s, as the XML parser has it, and ligatures their letters if flattened
                     word = word.replace("ſ", "s")
+                    if self.flatten_ligatures:
+                        word = ligatures_as_letters(word)
                     # Check to see if the word is longer than we want. More than 235 characters appear to cause problems in the indexer.
                     if len(word_in_utf8) > 200:
                         print(f"Long word in {input_file.name}: {word}", file=sys.stderr)

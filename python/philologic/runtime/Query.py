@@ -273,7 +273,7 @@ def words_per_hit(method, split):
     return 1 if method == "single_term" else len(split)
 
 
-def write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index):
+def write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures=False):
     """Write the expanded search terms of a query to filename.terms.
 
     Readers (e.g. collocation) wait for .terms to exist, so it has to appear complete: write it under a
@@ -285,7 +285,7 @@ def write_terms_file(filename, split, frequency_file, ascii_conversion, lowercas
     terms_tmp = f"{filename}.terms.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(terms_tmp, "w", encoding="utf8") as terms_file:
-            expand_query_not(split, frequency_file, terms_file, ascii_conversion, lowercase_index)
+            expand_query_not(split, frequency_file, terms_file, ascii_conversion, lowercase_index, flatten_ligatures)
     finally:
         os.replace(terms_tmp, f"{filename}.terms")
 
@@ -294,7 +294,14 @@ def rewrite_terms_file(db, qs, filename):
     """Write filename.terms again for query qs, for a finished search whose .terms file was removed."""
     split = split_terms(group_terms(parse_query(qs, query_patterns=db.locals.query_patterns)))
     frequency_file = db.path + "/frequencies/normalized_word_frequencies"
-    write_terms_file(filename, split, frequency_file, db.locals.ascii_conversion, db.locals["lowercase_index"])
+    write_terms_file(
+        filename,
+        split,
+        frequency_file,
+        db.locals.ascii_conversion,
+        db.locals["lowercase_index"],
+        db.locals["flatten_ligatures"],
+    )
 
 
 # The searches of co-occurrences: whether they are in query order, at exactly the distance, and in a text object
@@ -310,7 +317,7 @@ COOCCURRENCE_METHODS = {
 }
 
 
-def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index,
+def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures,
                 method, method_arg, overflow_words, object_level, corpus, lock, phrases=None, doc_sort=None):
     """Run search in a background thread. Always finishes the hitlist: as failed if the search raises, as refused if
     it stops for having too many results (see HitList.HitlistWriter: a co-occurrence search's hits may take
@@ -321,7 +328,7 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
     from philologic.runtime.multi_word_search import search_cooccurrences, search_phrase
 
     try:
-        write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index)
+        write_terms_file(filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures)
         doc_order = HitList.docs_in_sort_order(db_path, doc_sort, ascii_conversion) if doc_sort else None
 
         if phrases is not None and len(phrases) == 1 and method not in ("single_term", "phrase_ordered"):
@@ -366,7 +373,7 @@ def start_search(
         target=_run_search,
         args=(
             db.path, filename, split, frequency_file,
-            db.locals.ascii_conversion, db.locals["lowercase_index"],
+            db.locals.ascii_conversion, db.locals["lowercase_index"], db.locals["flatten_ligatures"],
             method, method_arg, db.locals.overflow_words, object_level, corpus, lock, phrase_lengths(grouped),
             doc_sort,
         ),

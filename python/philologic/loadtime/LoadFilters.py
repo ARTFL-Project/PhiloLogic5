@@ -8,6 +8,7 @@ from collections import Counter
 import lz4.frame
 from orjson import dumps, loads
 from philologic.loadtime.OHCOVector import Record
+from philologic.utils.ligatures import ligatures_as_letters
 from spacy.tokens import Doc as SpacyDoc
 
 
@@ -50,7 +51,8 @@ def generate_words_sorted(loader_obj, text):
 
 
 def spacy_tagger(loader_obj, text):
-    """Tag words with Spacy"""
+    """Tag words with Spacy. With flatten_ligatures, lemmas have their ligatures as letters, as words do."""
+    flatten_ligatures = loader_obj.parser_config.get("flatten_ligatures", True)  # as the parser has it
 
     def process_file():
         with open(text["raw"], encoding="utf8") as fh:
@@ -78,7 +80,8 @@ def spacy_tagger(loader_obj, text):
                 record.attrib["pos"] = parsed_word.pos_
                 record.attrib["tag"] = parsed_word.tag_
                 record.attrib["ent_type"] = parsed_word.ent_type_
-                record.attrib["lemma"] = parsed_word.lemma_
+                lemma = parsed_word.lemma_
+                record.attrib["lemma"] = ligatures_as_letters(lemma) if flatten_ligatures else lemma
                 print(record, file=tmp_file)
 
             spacy_sentence.tensor = None

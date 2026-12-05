@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from philologic.loadtime.PlainTextParser import PlainTextParser
+from philologic.utils.ligatures import ligatures_as_letters
 
 HATHI_MARKERS = r"^\{(?:[^{}]*_)?(\d+)\}$"
 
@@ -35,7 +36,7 @@ HATHI_TEXT = (
     "Last words.\n"
 )
 HATHI_WORDS = [
-    "the", "athenæum", "journal", "of", "literature",
+    "the", "athenaeum", "journal", "of", "literature",
     "café", "sont", "here", "and", "there", "a", "line", "ending", "a", "page",
     "the", "paragraph", "goes", "on",
     "last", "words",
@@ -80,11 +81,13 @@ class TestPageMarkers:
     """Tests for the lines which page_marker_regex makes page breaks."""
 
     def test_words_are_at_their_bytes(self):
-        """Test that every word's byte range slices out that word, after page markers and multibyte characters."""
+        """Test that every word's byte range slices out that word, after page markers and multibyte characters (as
+        the index has it: in lowercase, the long s as an s and ligatures as their letters)."""
         words = of_type(parse(HATHI_TEXT, page_marker_regex=HATHI_MARKERS, plain_text_section_length=60), "word")
         text = HATHI_TEXT.encode()
         for _, name, _, attrib in words:
-            assert text[attrib["start_byte"] : attrib["end_byte"]].decode().lower().replace("ſ", "s") == name
+            word = text[attrib["start_byte"] : attrib["end_byte"]].decode()
+            assert ligatures_as_letters(word.lower().replace("ſ", "s")) == name
 
     @pytest.mark.parametrize("section_length", [0, 60])
     def test_markers_are_not_indexed(self, section_length):
