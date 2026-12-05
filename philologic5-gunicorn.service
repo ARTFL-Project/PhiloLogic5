@@ -12,6 +12,8 @@ ExecStart=/var/lib/philologic5/philologic_env/bin/gunicorn \
 ExecReload=/bin/kill -s HUP $MAINPID
 Restart=on-failure
 RestartSec=5
+# Searches lock the word index's small tables in memory (see runtime/lmdb_env.keep_in_memory)
+LimitMEMLOCK=infinity
 
 # systemd creates /run/philologic/ on start, removes on stop
 RuntimeDirectory=philologic
