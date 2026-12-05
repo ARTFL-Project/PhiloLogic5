@@ -166,16 +166,24 @@ def make_sql_table(table, file_in, db_file="toms.db", indices=None, depth=7, ver
 
 
 
+def missing_value(attr_name):
+    """The value of a word attribute in the collocation arrays for a word without one"""
+    return "lemma:" if attr_name == "lemma" else ""
+
+
 def collocation_file_arrays(args):
     """Read one words_and_philo_ids file for make_collocation_database. Returns its words' ids in local
-    vocabularies (listed in order of first occurrence), and where its sentences start with their keys."""
-    path, word_attributes = args
+    vocabularies (listed in order of first occurrence), and where its sentences start with their keys; the ids of the
+    values of each word attribute of word_attributes, and with skip (a set), of each other attribute of its words not in
+    skip too, with the names of those some word has a value of."""
+    path, word_attributes, skip = args
     vocab = {}  # token string -> local ID
     token_ids = array.array("I")
     sent_starts = array.array("Q")  # position among the file's words where each sentence starts
     sent_keys_flat = array.array("I")  # 6 uint32s per sentence, flattened
     attr_vocabs = {attr_name: {} for attr_name in word_attributes}
     attr_ids = {attr_name: array.array("I") for attr_name in word_attributes}
+    seen = set(word_attributes)  # the attributes of the words so far
     word_count = 0
     current_sentence = None
     first_sentence = None
@@ -203,16 +211,23 @@ def collocation_file_arrays(args):
             token_ids.append(token_id)
 
             # Per-attribute IDs
-            for attr_name in word_attributes:
+            if skip is not None and not seen.issuperset(word_obj):
+                for attr_name in word_obj:
+                    if attr_name not in seen:
+                        seen.add(attr_name)
+                        if attr_name not in skip:  # (the words before have no value of it)
+                            attr_vocabs[attr_name] = {missing_value(attr_name): 0} if word_count else {}
+                            attr_ids[attr_name] = array.array("I", bytes(4 * word_count))
+            for attr_name, attr_vocab in attr_vocabs.items():
                 val = word_obj.get(attr_name, "")
                 if attr_name == "lemma":
                     val = f"lemma:{val}"
-                attr_vocab = attr_vocabs[attr_name]
                 if val not in attr_vocab:
                     attr_vocab[val] = len(attr_vocab)
                 attr_ids[attr_name].append(attr_vocab[val])
 
             word_count += 1
+    valued = [name for name, values in attr_vocabs.items() if len(values) > (missing_value(name) in values)]
     return (
         word_count,
         token_ids.tobytes(),
@@ -221,7 +236,8 @@ def collocation_file_arrays(args):
         sent_keys_flat.tobytes(),
         first_sentence,
         current_sentence,
-        {attr_name: (attr_ids[attr_name].tobytes(), list(attr_vocabs[attr_name])) for attr_name in word_attributes},
+        {attr_name: (attr_ids[attr_name].tobytes(), list(attr_vocabs[attr_name])) for attr_name in attr_ids},
+        valued,
     )
 
 
@@ -236,11 +252,14 @@ def to_global_ids(local_ids, local_vocab, global_vocab):
     return mapping[np.frombuffer(local_ids, dtype=np.uint32)]
 
 
-def make_collocation_database(loader_obj, db_destination):
+def make_collocation_database(loader_obj, db_destination, skip=None):
     """Build flat columnar arrays for vectorized collocation computation.
 
     Creates numpy arrays storing token IDs, sentence offsets, and sentence keys
-    that enable fully vectorized collocation counting at runtime.
+    that enable fully vectorized collocation counting at runtime, with those of the attributes of words of
+    loader_obj.word_attributes, and with skip (a set), of the other attributes of the words not in skip some word has a
+    value of, if they have some other than a lemma (as the loader has it, see Loader.build_inverted_index). Returns the
+    attributes they have.
     """
     print(f"{time.ctime()}: Building collocation columnar database...")
 
@@ -250,11 +269,13 @@ def make_collocation_database(loader_obj, db_destination):
     sent_offsets = [np.zeros(1, dtype=np.uint64)]  # uint64 arrays, cumulative word count
 
     # Per-attribute arrays (only if word_attributes exist)
+    word_attributes = list(loader_obj.word_attributes)
     attr_vocabs = {}
     attr_ids = {}
-    for attr_name in loader_obj.word_attributes:
+    for attr_name in word_attributes:
         attr_vocabs[attr_name] = {}
         attr_ids[attr_name] = []
+    valued = set()  # the attributes some word has a value of
 
     word_count = 0
     current_sentence = None
@@ -268,7 +289,7 @@ def make_collocation_database(loader_obj, db_destination):
             key=lambda x: int(x.name.split(".")[0]),
         )
     ]
-    jobs = [(path, list(loader_obj.word_attributes)) for path in raw_words_files]
+    jobs = [(path, word_attributes, skip) for path in raw_words_files]
     workers = max(1, getattr(loader_obj, "cores", 1) or 1)
     # Forked workers: unlike with a multiprocess Pool, one dying (killed for lack of memory) raises an error rather than
     # leaving the load waiting forever
@@ -294,9 +315,11 @@ def make_collocation_database(loader_obj, db_destination):
                     first_sentence,
                     last_sentence,
                     file_attrs,
+                    file_valued,
                 ) = file_result
                 if file_word_count == 0:
                     continue
+                valued.update(file_valued)
                 sent_starts = np.frombuffer(sent_starts, dtype=np.uint64)
                 file_sent_keys = np.frombuffer(file_sent_keys, dtype=np.uint32)
                 if first_sentence == current_sentence:  # continues the last sentence of the previous file
@@ -309,14 +332,26 @@ def make_collocation_database(loader_obj, db_destination):
                 current_sentence = last_sentence
 
                 token_ids.append(to_global_ids(file_token_ids, file_vocab, vocab))
-                for attr_name, (file_attr_ids, file_attr_vocab) in file_attrs.items():
-                    attr_ids[attr_name].append(to_global_ids(file_attr_ids, file_attr_vocab, attr_vocabs[attr_name]))
+                for attr_name in file_attrs.keys() - attr_ids.keys():  # first found in this file: none before has it
+                    attr_vocabs[attr_name] = {missing_value(attr_name): 0} if word_count else {}
+                    attr_ids[attr_name] = [np.zeros(word_count, dtype=np.uint32)]
+                for attr_name, file_attr_ids in attr_ids.items():
+                    if attr_name in file_attrs:
+                        local_ids, local_vocab = file_attrs[attr_name]
+                    else:  # (no word of this file has it)
+                        local_ids, local_vocab = bytes(4 * file_word_count), [missing_value(attr_name)]
+                    file_attr_ids.append(to_global_ids(local_ids, local_vocab, attr_vocabs[attr_name]))
 
                 word_count += file_word_count
                 pbar.update(file_word_count)
 
     # Final sentence offset
     sent_offsets.append(np.array([word_count], dtype=np.uint64))
+
+    if skip is not None:  # the attributes found: those with a value, if they aren't a lemma alone
+        word_attributes = sorted(set(word_attributes) | (valued if valued - {"lemma"} else set()))
+        for attr_name in set(attr_ids) - set(word_attributes):
+            del attr_ids[attr_name], attr_vocabs[attr_name]
 
     token_ids = np.concatenate(token_ids).astype(np.uint32) if token_ids else np.empty(0, dtype=np.uint32)
     sent_keys_flat = np.concatenate(sent_keys_flat) if sent_keys_flat else np.empty(0, dtype=np.uint32)
@@ -444,7 +479,7 @@ def make_collocation_database(loader_obj, db_destination):
         )
 
     # Save per-attribute arrays
-    for attr_name in loader_obj.word_attributes:
+    for attr_name in word_attributes:
         attr_arr = attr_ids[attr_name] if isinstance(attr_ids[attr_name], np.ndarray) else np.frombuffer(attr_ids[attr_name], dtype=np.uint32).copy()
         np.save(os.path.join(db_destination, f"attr_{attr_name}_ids.npy"), attr_arr)
         attr_vocab_reverse = np.empty(len(attr_vocabs[attr_name]), dtype=object)
@@ -477,6 +512,7 @@ def make_collocation_database(loader_obj, db_destination):
     write_corpus_counts(db_destination)
 
     print(f"{time.ctime()}: Collocation database built successfully.")
+    return word_attributes
 
 
 # What the corpus counts are counted from, for words and for lemmas: the id of each running word, the offsets of the
@@ -681,7 +717,7 @@ def build_word_forms_lmdb(loader_obj):
 
     Combines lemmas, word_attributes, and lemma_word_attributes into a single
     sorted LMDB with empty values. Used by expand_query_not and expand_autocomplete
-    for fast prefix/regex scanning without touching the large words.lmdb.
+    for fast prefix/regex scanning without touching the large word index (hits.lmdb).
     Skipped if none of the flat files exist (plain word-only corpus).
     """
     import lmdb

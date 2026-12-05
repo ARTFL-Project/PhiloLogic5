@@ -154,8 +154,8 @@ class CorpusManager:
             if not (data_path / "toms.db").exists():
                 print(f"Cache miss: {corpus_path.name} — toms.db not found")
                 return False
-            if not (data_path / "words.lmdb").exists():
-                print(f"Cache miss: {corpus_path.name} — words.lmdb not found")
+            if not (data_path / "hits.lmdb").exists():
+                print(f"Cache miss: {corpus_path.name} — hits.lmdb not found")
                 return False
             print(f"Cache hit: {corpus_path.name}")
             return True

@@ -1,10 +1,10 @@
-import hashlib
 import io
 import os
 import sys
 
 from philologic.runtime.DB import DB
 from philologic.runtime.exceptions import BadRequest
+from philologic.runtime.hits import OVERFLOW_DIR, index_path, overflow_count, overflow_name, rows, stored_count, tables
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.Query import filter_philo_ids, get_word_array, split_terms
 from philologic.runtime.QuerySyntax import group_terms, parse_query
@@ -12,8 +12,6 @@ from philologic.runtime.term_expansion import expand_query_not
 
 OBJECT_LEVEL = {"doc": 6, "div1": 5, "div2": 4, "div3": 3, "para": 2, "sent": 1}
 OBJ_DICT = {"doc": 1, "div1": 2, "div2": 3, "div3": 4, "para": 5, "sent": 6, "word": 7}
-
-HIT_SIZE = 9 * 4  # a hit is 9 uint32s, so a raw hit buffer's length gives the hit count
 
 # Term kinds that can carry a word property, and the kind they become once they do
 PROPERTY_KINDS = {"TERM": "ATTR", "QUOTE": "ATTR", "LEMMA": "LEMMA_ATTR"}
@@ -39,7 +37,7 @@ def with_property(group, word_property, value):
 
 
 def index_keys(db, group):
-    """Return the words.lmdb keys a single-word term group expands to.
+    """Return the index keys a single-word term group expands to.
 
     Such a group resolves to a set of index keys — one per matching form — whose stored hit
     buffers we can count directly, so no search is needed.
@@ -58,7 +56,8 @@ def index_keys(db, group):
 
 
 def count_hits(txn, keys, overflow_words, db_path, corpus):
-    """Count the hits stored under `keys`, restricted to the objects of `corpus` when there is one.
+    """Count the hits stored under `keys`, restricted to the objects of `corpus` when there is one (their hits made
+    into rows, with the ids of their sentences, to find those in it).
 
     Each key holds the hits for one word form, so the forms are disjoint and the counts add up
     the same way the search's merge of those arrays would.
@@ -66,22 +65,22 @@ def count_hits(txn, keys, overflow_words, db_path, corpus):
     count = 0
     for key in keys:
         if corpus is None:
-            # No metadata filter: the hit count is just the size of the stored hit buffer,
+            # No metadata filter: the hit count is the number the stored value starts with,
             # so we never have to materialize the array.
             if key in overflow_words:
-                path = os.path.join(db_path, "overflow_words", f"{hashlib.sha256(key.encode('utf8')).hexdigest()}.bin")
+                path = os.path.join(db_path, OVERFLOW_DIR, overflow_name(key))
                 try:
-                    count += os.path.getsize(path) // HIT_SIZE
+                    count += overflow_count(path)
                 except OSError:
                     pass
             else:
                 buffer = txn.get(key.encode("utf8"))
                 if buffer is not None:
-                    count += len(buffer) // HIT_SIZE
+                    count += stored_count(buffer)
             continue
         word_array = get_word_array(txn, key, overflow_words, db_path)
         if len(word_array):
-            count += len(filter_philo_ids(corpus, word_array))
+            count += len(filter_philo_ids(corpus, rows(word_array, tables(db_path)[1])))
     return count
 
 
@@ -134,13 +133,13 @@ def get_word_property_count(request, config):
         possible_word_properties = config.word_attributes[request.word_property]
         groups = {value: with_property(split[0], request.word_property, value) for value in possible_word_properties}
 
-        # Counting hits per property value needs no search: the count falls out of the size of each
-        # key's stored hit buffer, optionally filtered against the metadata corpus.
+        # Counting hits per property value needs no search: the count is the number each key's stored
+        # value starts with, optionally filtered against the metadata corpus.
         corpus, empty_corpus = get_corpus(db, request)
         if not empty_corpus and None not in groups.values():
             keys = {value: index_keys(db, group) for value, group in groups.items()}
             overflow_words = db.locals.overflow_words
-            with lmdb_env(f"{db.path}/words.lmdb") as env, env.begin(buffers=True) as txn:
+            with lmdb_env(index_path(db.path)) as env, env.begin(buffers=True) as txn:
                 for value, group in groups.items():
                     query = " ".join(token for _, token in group)
                     try:

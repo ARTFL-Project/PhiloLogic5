@@ -172,7 +172,7 @@ DB_LOCALS_DEFAULTS = {
     },
     "overflow_words": {
         "value": set(),
-        "comment": "# The overflow_words variable is a set of words which are not indexed in the database, but stored as blobs in the data/overflow_words directory.",
+        "comment": "# The overflow_words variable is a set of words which are not indexed in the database, but stored as blobs in the data/overflow_hits directory.",
     },
     "query_patterns": {
         "value": None,

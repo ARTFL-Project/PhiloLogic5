@@ -5,7 +5,8 @@ Usage:
     python migrate.py /var/www/html/philologic5
 
 Performs the following phases (ordered to minimize disruption):
-  1. Migrate collocation data, build normalized_word_frequencies.lmdb, and clean stale KWIC caches
+  1. Migrate collocation data, build normalized_word_frequencies.lmdb, convert the word index (hits.lmdb), and
+     clean stale KWIC caches
   2. Remove legacy CGI files (reports/, scripts/, dispatcher.py, webApp.py, .htaccess)
   3. Copy updated app/ source to each database
   4. Rebuild the frontend (npm run build) for each database
@@ -129,6 +130,29 @@ def ensure_metadata_word_index(db_path):
     print(f"  Metadata word index built ({n_keys} keys, {size / 1e6:.0f} MB)")
 
 
+def ensure_compact_index(db_path, cores=4):
+    """Write the word index in the format of this version (data/hits.lmdb, see philologic.utils.compact_index) if
+    absent: from words.lmdb, with the collocation arrays (migrate_collocation). words.lmdb is left as it is. Returns
+    what was done."""
+    from philologic.utils.compact_index import OLD_INDEX, convert
+    from philologic.runtime.hits import INDEX, SENTENCES
+
+    data_path = os.path.join(db_path, "data")
+    if os.path.exists(os.path.join(data_path, INDEX)):
+        print(f"  {INDEX} already exists — skipping")
+        return "already exists"
+    if not os.path.exists(os.path.join(data_path, SENTENCES)):
+        print(f"  Skipping {INDEX} (no {SENTENCES})")
+        return f"skipped (no {SENTENCES})"
+    if not os.path.exists(os.path.join(data_path, OLD_INDEX)):
+        print(f"  Skipping {INDEX} (no {OLD_INDEX})")
+        return f"skipped (no {OLD_INDEX})"
+    print(f"  Writing {INDEX} from {OLD_INDEX}...")
+    summary = convert(data_path, cores)
+    print(f"  {INDEX}: {summary}")
+    return "built"
+
+
 def migrate_collocation(db_path):
     """Migrate collocation data for a single database."""
     data_path = os.path.join(db_path, "data")
@@ -194,7 +218,7 @@ def migrate_collocation(db_path):
     print(f"  Collocation database: {len(files)} files, {total_size / 1e6:.0f} MB")
 
 
-def _migrate_one(db_path):
+def _migrate_one(db_path, cores=4):
     """Worker for parallel data migration. Returns (name, summary)."""
     import contextlib
 
@@ -222,6 +246,7 @@ def _migrate_one(db_path):
             ensure_norm_lmdb(db_path)
             ensure_forms_lmdb(db_path)
             ensure_metadata_word_index(db_path)
+            hits_summary = ensure_compact_index(db_path, cores)
 
     # Build one-line summary
     parts = []
@@ -259,11 +284,12 @@ def _migrate_one(db_path):
         parts.append(f"meta-lmdb: built ({size / 1e6:.0f} MB)")
     else:
         parts.append("meta-lmdb: skipped (no metadata freq files)")
+    parts.append(f"hits-lmdb: {hits_summary}")
 
     return name, " | ".join(parts)
 
 
-def _pipeline_one(db_path, skip_collocation=False):
+def _pipeline_one(db_path, skip_collocation=False, cores=4):
     """Run the full migration pipeline for a single database. Returns (name, results_dict)."""
     import contextlib
 
@@ -272,7 +298,7 @@ def _pipeline_one(db_path, skip_collocation=False):
 
     # Phase 1: Data migration
     if not skip_collocation:
-        _, data_summary = _migrate_one(db_path)
+        _, data_summary = _migrate_one(db_path, cores)
         results["data"] = data_summary
     else:
         results["data"] = "skipped (--skip-collocation)"
@@ -477,6 +503,12 @@ def main():
         "-j", "--jobs", type=int, default=1,
         help="Number of databases to process in parallel (default: 1)",
     )
+    parser.add_argument(
+        "--cores",
+        type=int,
+        default=4,
+        help="Processes each database's word index is converted in (default: 4)",
+    )
     args = parser.parse_args()
 
     # Validate paths
@@ -515,10 +547,7 @@ def main():
         print(f"{'=' * 60}")
 
         with ProcessPoolExecutor(max_workers=n_jobs) as pool:
-            futures = {
-                pool.submit(_pipeline_one, db, args.skip_collocation): db
-                for db in by_size
-            }
+            futures = {pool.submit(_pipeline_one, db, args.skip_collocation, args.cores): db for db in by_size}
             for future in as_completed(futures):
                 try:
                     name, results = future.result()
@@ -546,6 +575,7 @@ def main():
                 ensure_norm_lmdb(db_path)
                 ensure_forms_lmdb(db_path)
                 ensure_metadata_word_index(db_path)
+                ensure_compact_index(db_path, args.cores)
         else:
             print("\nPhase 1: Skipped (--skip-collocation)")
 

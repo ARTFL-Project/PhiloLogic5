@@ -20,7 +20,7 @@ class TestShakespeareCorpusBuild:
         db_path = Path(shakespeare_db_path)
         assert db_path.exists(), "Database directory should exist"
         assert (db_path / "toms.db").exists(), "toms.db should exist"
-        assert (db_path / "words.lmdb").exists(), "words.lmdb should exist"
+        assert (db_path / "hits.lmdb").exists(), "hits.lmdb should exist"
 
     def test_sql_tables_created(self, shakespeare_db_path):
         """Test that all required SQL tables exist."""
@@ -59,7 +59,7 @@ class TestShakespeareCorpusBuild:
         """Test that word index has reasonable content."""
         from philologic.runtime.lmdb_env import lmdb_env  # (as searches open it, which keep it open)
 
-        lmdb_path = Path(shakespeare_db_path) / "words.lmdb"
+        lmdb_path = Path(shakespeare_db_path) / "hits.lmdb"
         with lmdb_env(str(lmdb_path)) as env, env.begin() as txn:
             common_words = [b"the", b"and", b"to", b"of", b"a"]
             found_count = sum(1 for w in common_words if txn.get(w) is not None)
@@ -69,7 +69,7 @@ class TestShakespeareCorpusBuild:
         """Test that LMDB word index is valid and queryable."""
         from philologic.runtime.lmdb_env import lmdb_env  # (as searches open it, which keep it open)
 
-        lmdb_path = Path(shakespeare_db_path) / "words.lmdb"
+        lmdb_path = Path(shakespeare_db_path) / "hits.lmdb"
         with lmdb_env(str(lmdb_path)) as env, env.begin() as txn:
             assert txn.get(b"the") is not None, "'the' should be indexed"
             assert txn.get(b"hamlet") is not None, "'hamlet' should be indexed"
@@ -85,7 +85,7 @@ class TestELTeCCorpusBuild:
         db_path = Path(eltec_db_path)
         assert db_path.exists(), "Database directory should exist"
         assert (db_path / "toms.db").exists(), "toms.db should exist"
-        assert (db_path / "words.lmdb").exists(), "words.lmdb should exist"
+        assert (db_path / "hits.lmdb").exists(), "hits.lmdb should exist"
 
     def test_document_count(self, eltec_db_path):
         """Test that all 100 novels were loaded."""

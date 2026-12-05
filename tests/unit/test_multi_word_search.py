@@ -16,6 +16,8 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from philologic.runtime import multi_word_search  # noqa: E402
+from philologic.runtime.hits import Hits, compact, division_tables, doc_starts, gather, hits_of, keys_of  # noqa: E402
+from philologic.runtime.hits import layouts, rows as hit_rows  # noqa: E402
 from philologic.runtime.Query import _partial_merge_first_n  # noqa: E402
 from philologic.runtime.multi_word_search import (  # noqa: E402
     _corpus_arrays,
@@ -23,11 +25,12 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
     _common_sentence_hits,
     _cooc_match_doc_two_groups,
     _groups_overlap,
-    _in_corpus,
+    _kept,
     _n_groups_docs,
     _no_hits,
     _no_sentences,
     _one_group_docs,
+    _phrase_docs,
     _process_n_groups_numba,
     _process_n_groups_within,
     _search_docs,
@@ -36,10 +39,68 @@ from philologic.runtime.multi_word_search import (  # noqa: E402
 )
 
 
+class Tables:
+    """The tables of hits given as hitlist rows (arrays of them): the sentence table of their sentences, where each
+    document's start in it, the division table, and the division of each sentence (see hits.division_tables)"""
+
+    def __init__(self, row_arrays):
+        ids = np.concatenate([rows[:, :6] for rows in row_arrays] + [np.ones((1, 6), np.uint32)])
+        self.sentences = np.ascontiguousarray(np.unique(ids, axis=0), dtype=np.uint32)
+        self.starts = doc_starts(self.sentences)
+        self.division_ids, _, self.division_of_row = division_tables(self.sentences)
+        self.small = (self.starts, self.division_ids)  # (as hits.tables gives them)
+
+
+def as_hits(rows, tables):
+    """The Hits of hits given as hitlist rows (in the order of their keys, as the index has them)"""
+    keys, fields, in_order, bad = compact(
+        np.ascontiguousarray(rows, dtype=np.uint32), tables.sentences, tables.division_of_row
+    )
+    assert in_order and bad < 0
+    return hits_of(keys, fields)
+
+
+def compacted(row_arrays):
+    """The Hits of arrays of hitlist rows, and their tables"""
+    tables = Tables(row_arrays)
+    return [as_hits(rows, tables) for rows in row_arrays], tables
+
+
+def layout_of(hits):
+    """The layouts of Hits, as the kernels take them"""
+    return layouts(np.array([h.data.ctypes.data for h in hits], dtype=np.int64))
+
+
+def doc_hits(hits):
+    """Hits as a document's hits of each group (keys, no references, the form, its first hit)"""
+    return [(keys_of(h), np.empty(0, np.uint64), f, h.start) for f, h in enumerate(hits)]
+
+
+def ref_rows(lay, refs, tables):
+    """The hitlist rows of the hits of references"""
+    return hit_rows(Hits(gather(lay, refs), len(refs)), tables.division_ids)
+
+
+def common_sentences(hits, tables):
+    """_common_sentence_hits of Hits"""
+    return _common_sentence_hits(List(doc_hits(hits)), 6, layout_of(hits), tables.division_ids)
+
+
+def match_two_groups(hits, ordered, max_distance, exact, dedup):
+    """The hits of a search of two groups (hitlist rows of each) in one document"""
+    hits, tables = compacted(hits)
+    lay = layout_of(hits)
+    first, second = doc_hits(hits)
+    return _cooc_match_doc_two_groups(
+        lay, tables.division_ids, *first, *second, 6, ordered, max_distance, exact, dedup, 0, ALL
+    )[0]
+
+
 def match_n_groups(hits, ordered, max_distance, exact, dedup):
     """The hits of a search of N groups in one document, as _n_groups_docs finds them (before putting them in text
     order)."""
-    common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+    hits, tables = compacted(hits)
+    common, offsets, sizes, n_sentences = common_sentences(hits, tables)
     kernel = _process_n_groups_within if max_distance else _process_n_groups_numba
     return kernel(common, sizes, offsets, len(hits), n_sentences, ordered, max_distance, exact, None, 0, dedup, 0,
                   ALL)[0]
@@ -84,7 +145,7 @@ def search_rows(sentences, groups, ordered, max_distance=0, exact=False):
     dedup = not ordered and _groups_overlap(groups)
     hits = [make_hits(sentences, set(g)) for g in groups]
     if len(groups) == 2:
-        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup, 0, ALL)[0]
+        rows = match_two_groups(hits, ordered, max_distance, exact, dedup)
     else:
         rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
     return _text_order(rows, 6)
@@ -94,7 +155,7 @@ def search(sentences, groups, ordered, max_distance=0, exact=False):
     dedup = not ordered and _groups_overlap(groups)
     hits = [make_hits(sentences, set(g)) for g in groups]
     if len(groups) == 2:
-        rows = _cooc_match_doc_two_groups(hits[0], hits[1], 6, ordered, max_distance, exact, dedup, 0, ALL)[0]
+        rows = match_two_groups(hits, ordered, max_distance, exact, dedup)
     else:
         rows = match_n_groups(hits, ordered, max_distance, exact, dedup)
     return positions(rows, len(groups))
@@ -168,8 +229,8 @@ class TestTextOrder:
     def test_sentences_past_255(self):
         """Their ids were sorted by their bytes, little-endian: 256 (00 01 00 00) came before 255 (ff 00 00 00)."""
         sentences = [["a", "b"]] * 300
-        hits = [make_hits(sentences, {w}) for w in "ab"] + [make_hits(sentences, {"a", "b"})]
-        common, common_offsets, common_sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+        hits, tables = compacted([make_hits(sentences, {w}) for w in "ab"] + [make_hits(sentences, {"a", "b"})])
+        common, common_offsets, common_sizes, n_sentences = common_sentences(hits, tables)
         sentence_ids = [int(s) for s in common[: common_sizes[0].sum(), 5]]
         assert n_sentences == 300
         assert sentence_ids == sorted(sentence_ids) == list(range(1, 301))
@@ -236,7 +297,8 @@ class TestWithinDistance:
             hits, groups = random_groups(rng, n_groups, int(rng.integers(1, 4)), int(rng.integers(3, 25)), 6)
             if any(len(h) == 0 for h in hits):
                 continue
-            common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+            hits, tables = compacted(hits)
+            common, offsets, sizes, n_sentences = common_sentences(hits, tables)
             ordered = bool(rng.integers(0, 2))
             dedup = not ordered and _groups_overlap([list(g) for g in groups])
             distance = int(rng.integers(n_groups - 1, n_groups + 6))
@@ -279,7 +341,8 @@ def test_forms_of_a_word_in_order():
         docs = sorted(set(rng.integers(1, 12, 4).tolist()))
         for corpus in (None, np.array([[d, 0, 0, 0, 0, 0, 0] for d in docs], np.uint32)):
             out = io.BytesIO()
-            _search_docs(out, _one_group_docs, _Forms([arrays]), corpus, 9)
+            hits, tables = compacted(arrays)
+            _search_docs(out, _one_group_docs, _Forms([hits], tables.small), corpus, 9)
             found = np.frombuffer(out.getvalue(), np.uint32).reshape(-1, 9)
             every = np.concatenate(arrays)
             expected = every[np.lexsort((every[:, 8], every[:, 0]))]
@@ -313,7 +376,8 @@ def test_forms_of_a_word_in_a_corpus_of_divisions():
         corpus = np.unique(objects, axis=0)
         depths = np.argmax(np.pad(corpus, ((0, 0), (0, 1))) == 0, axis=1)
         out = io.BytesIO()
-        _search_docs(out, _one_group_docs, _Forms([arrays]), corpus, 9)
+        hits, tables = compacted(arrays)
+        _search_docs(out, _one_group_docs, _Forms([hits], tables.small), corpus, 9)
         found = np.frombuffer(out.getvalue(), np.uint32).reshape(-1, 9)
         every = np.concatenate(arrays)
         every = every[np.lexsort((every[:, 8], every[:, 0]))]
@@ -342,7 +406,11 @@ def test_hits_in_a_corpus():
         depths = np.argmax(np.pad(corpus, ((0, 0), (0, 1))) == 0, axis=1)
         within = [any(d > 1 and (hit[:d] == row[:d]).all() for row, d in zip(corpus, depths)) for hit in hits]
         _, _, rows, depth_starts = _corpus_arrays(corpus)
-        assert np.array_equal(_in_corpus(hits, rows, depth_starts), hits[np.array(within, dtype=bool)])
+        tables = Tables([hits])
+        compact_hits = as_hits(hits, tables)
+        lay = layout_of([compact_hits])
+        _, refs = _kept(lay, keys_of(compact_hits), 0, 0, tables.division_ids, rows, depth_starts, 2, True)
+        assert np.array_equal(ref_rows(lay, refs, tables), hits[np.array(within, dtype=bool)])
 
 
 @pytest.mark.unit
@@ -360,7 +428,9 @@ def test_first_hits_of_the_forms_of_a_word():
             hits[:, 7] = form
             arrays.append(hits[np.lexsort((hits[:, 8], hits[:, 0]))])
         n = int(rng.integers(1, 120))
-        first, rest = _partial_merge_first_n(arrays, n)
+        hits, tables = compacted(arrays)
+        first, rest = _partial_merge_first_n(hits, n, tables.starts)
+        first, rest = hit_rows(first, tables.division_ids), [hit_rows(r, tables.division_ids) for r in rest]
         every = np.concatenate(arrays)
         expected = every[np.lexsort((every[:, 8], every[:, 0]), axis=0)][:n]
         assert np.array_equal(first, expected)
@@ -368,6 +438,75 @@ def test_first_hits_of_the_forms_of_a_word():
         assert sum(taken) == len(first)
         assert all(np.array_equal(r, a[t:]) for a, r, t in zip(arrays, rest, taken))
         assert all(np.array_equal(first[first[:, 7] == form], a[:t]) for form, (a, t) in enumerate(zip(arrays, taken)))
+
+
+def derived(rows, drop, tables):
+    """The Hits of the hits of rows but those of drop (a boolean array over them) as the index has those of a word's
+    most common value of an attribute: the word's (all of rows), but those to skip (see hits.index_hits)"""
+    whole = as_hits(rows, tables)
+    return Hits(whole.data, whole.n, 0, np.flatnonzero(drop).astype(np.uint32))
+
+
+def random_text(rng, n_forms):
+    """The hitlist rows of each of n_forms forms in a few documents of a few sentences (each word one form's at most),
+    in divisions of a few sentences each"""
+    arrays = [[] for _ in range(n_forms)]
+    for doc in range(1, int(rng.integers(2, 7))):
+        byte = 0
+        for sent in range(1, int(rng.integers(2, 9))):
+            for pos in range(1, int(rng.integers(2, 12))):
+                byte += int(rng.integers(1, 20))
+                form = int(rng.integers(0, n_forms + 2))
+                if form < n_forms:
+                    arrays[form].append([doc, sent // 3 + 1, 1, 1, 1, sent, doc, pos, byte])
+    return [np.array(a, dtype=np.uint32).reshape(-1, 9) for a in arrays]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("n_groups", [1, 2, 3])
+def test_searches_of_forms_with_hits_to_skip(n_groups):
+    """Searches of words some of whose forms have hits to skip (a word's hits of its most common value of an attribute:
+    the word's but some, see hits.index_hits) find what they find in those hits stored as they are, with a corpus
+    (of documents and divisions) or not, and so do the first hits of a word's forms"""
+    rng = np.random.default_rng(11 + n_groups)
+    for _ in range(150):
+        forms_per_group = [int(rng.integers(1, 4)) for _ in range(n_groups)]
+        arrays = random_text(rng, sum(forms_per_group))
+        drops = [rng.random(len(a)) < (0.4 if rng.random() < 0.6 else 0) for a in arrays]
+        if any(not (~d).any() for d in drops):  # (a form without hits left isn't searched)
+            continue
+        tables = Tables(arrays)
+        with_skips = [derived(a, d, tables) for a, d in zip(arrays, drops)]
+        stored = [as_hits(a[~d], tables) for a, d in zip(arrays, drops)]
+        bounds = np.cumsum([0] + forms_per_group)
+        groups = [lambda forms, g=g: [forms[f] for f in range(bounds[g], bounds[g + 1])] for g in range(n_groups)]
+        docs = sorted(set(rng.integers(1, 6, 3).tolist()))
+        whole = [[d, 0, 0, 0, 0, 0, 0] for d in docs[:1]]
+        parts = [[d, int(rng.integers(1, 4)), 0, 0, 0, 0, 0] for d in docs[1:]]
+        n_first = int(rng.integers(1, 40))
+        for corpus in (None, np.unique(np.array(whole + parts, np.uint32), axis=0)):
+            found = []
+            for forms in (with_skips, stored):
+                grouped = [group(forms) for group in groups]
+                out = io.BytesIO()
+                if n_groups == 1:
+                    _search_docs(out, _one_group_docs, _Forms(grouped, tables.small), corpus, 9)
+                    first, rest = _partial_merge_first_n(grouped[0], n_first, tables.starts)
+                    out.write(hit_rows(first, tables.division_ids).tobytes())
+                    for hits in rest:
+                        out.write(np.uint32(len(hits)).tobytes() + hit_rows(hits, tables.division_ids).tobytes())
+                elif n_groups == 2:
+                    for order, distance, exact in ((False, 3, False), (True, 0, False), (False, 2, True)):
+                        _search_docs(out, _two_groups_docs, _Forms(grouped, tables.small), corpus, 11, 6, order,
+                                     distance, exact, False, pending=_no_hits(2))
+                    _search_docs(out, _phrase_docs, _Forms(grouped, tables.small), corpus, 11)
+                else:
+                    for order, distance in ((False, 0), (True, 4), (False, 3)):
+                        _search_docs(out, _n_groups_docs, _Forms(grouped, tables.small), corpus, 13, 6, order,
+                                     distance, False, None, 0, False, pending=_no_sentences(3))
+                    _search_docs(out, _phrase_docs, _Forms(grouped, tables.small), corpus, 13)
+                found.append(out.getvalue())
+            assert found[0] == found[1]
 
 
 def in_parts(kernel, room, *args):
@@ -393,10 +532,14 @@ def test_a_document_in_parts(n_groups):
         dedup = not ordered and _groups_overlap([list(g) for g in groups])
         distance = int(rng.integers(0, 2)) * int(rng.integers(n_groups - 1, n_groups + 6))
         exact = bool(distance and rng.integers(0, 2))
+        hits, tables = compacted(hits)
         if n_groups == 2:
-            args = (_cooc_match_doc_two_groups, hits[0], hits[1], 6, ordered, distance, exact, dedup)
+            lay = layout_of(hits)
+            first, second = doc_hits(hits)
+            args = (_cooc_match_doc_two_groups, lay, tables.division_ids, *first, *second, 6, ordered, distance,
+                    exact, dedup)
         else:
-            common, offsets, sizes, n_sentences = _common_sentence_hits(List(hits), 6)
+            common, offsets, sizes, n_sentences = common_sentences(hits, tables)
             kernel = _process_n_groups_within if distance else _process_n_groups_numba
             args = (kernel, common, sizes, offsets, n_groups, n_sentences, ordered, distance, exact, None, 0, dedup)
         whole = args[0](*args[1:], 0, ALL)[0]
@@ -420,17 +563,19 @@ def test_searches_in_small_batches(n_groups, monkeypatch):
         group_arrays = [[np.concatenate(arrays)] for arrays in group_arrays]
         if any(len(arrays[0]) == 0 for arrays in group_arrays):
             continue
+        hits, tables = compacted([arrays[0] for arrays in group_arrays])
+        group_arrays = [[h] for h in hits]
         out_cols = 9 + 2 * (n_groups - 1)
         found = []
         for call_bytes in (8 << 20, 4 * out_cols, 3 * 4 * out_cols):
             monkeypatch.setattr(multi_word_search, "_CALL_BYTES", call_bytes)
             out = io.BytesIO()
             if n_groups == 2:
-                _search_docs(out, _two_groups_docs, _Forms(group_arrays), None, out_cols, 6, False, 0, False, True,
-                             pending=_no_hits(2))
+                _search_docs(out, _two_groups_docs, _Forms(group_arrays, tables.small), None, out_cols, 6, False, 0,
+                             False, True, pending=_no_hits(2))
             else:
-                _search_docs(out, _n_groups_docs, _Forms(group_arrays), None, out_cols, 6, False, 0, False, None, 0,
-                             True, pending=_no_sentences(n_groups))
+                _search_docs(out, _n_groups_docs, _Forms(group_arrays, tables.small), None, out_cols, 6, False, 0,
+                             False, None, 0, True, pending=_no_sentences(n_groups))
             found.append(out.getvalue())
         assert found[1] == found[0] and found[2] == found[0], trial
         searched += bool(found[0])
@@ -464,6 +609,8 @@ def test_searches_in_an_order_of_documents(n_groups, monkeypatch):
         group_arrays = [[np.concatenate(arrays)] for arrays in group_arrays]
         if any(len(arrays[0]) == 0 for arrays in group_arrays):
             continue
+        hits, tables = compacted([arrays[0] for arrays in group_arrays])
+        group_arrays = [[h] for h in hits]
         out_cols = 9 + 2 * (n_groups - 1)
         if n_groups == 1:
             kernel, args, pending = _one_group_docs, (), ()
@@ -472,7 +619,7 @@ def test_searches_in_an_order_of_documents(n_groups, monkeypatch):
         else:
             kernel, args, pending = _n_groups_docs, (6, False, 0, False, None, 0, True), _no_sentences(n_groups)
         out = io.BytesIO()
-        _search_docs(out, kernel, _Forms(group_arrays), None, out_cols, *args, pending=pending)
+        _search_docs(out, kernel, _Forms(group_arrays, tables.small), None, out_cols, *args, pending=pending)
         unsorted = out.getvalue()
         docs = rng.permutation(np.arange(1, n_docs + 1)).astype(np.uint32)[: int(rng.integers(1, n_docs + 1))]
         counts = [None, rng.integers(0, 3, len(docs)).astype(np.int64), np.zeros(len(docs), np.int64)]
@@ -480,7 +627,7 @@ def test_searches_in_an_order_of_documents(n_groups, monkeypatch):
             for call_bytes in (8 << 20, 4 * out_cols, 5 * 4 * out_cols):
                 monkeypatch.setattr(multi_word_search, "_CALL_BYTES", call_bytes)
                 out = io.BytesIO()
-                _search_docs(out, kernel, _Forms(group_arrays), None, out_cols, *args, pending=pending,
+                _search_docs(out, kernel, _Forms(group_arrays, tables.small), None, out_cols, *args, pending=pending,
                              doc_order=(docs, word_counts))
                 assert out.getvalue() == rank_sorted(unsorted, out_cols, docs), (trial, call_bytes)
         searched += bool(unsorted)

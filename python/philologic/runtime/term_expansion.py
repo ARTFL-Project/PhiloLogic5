@@ -12,6 +12,7 @@ import lmdb
 import regex as re
 from unidecode import unidecode
 
+from philologic.runtime.hits import INDEX
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import quoted_text
 from philologic.runtime.word_properties import property_names, split_properties
@@ -251,7 +252,8 @@ def _normalize_pattern(token: str, lowercase: bool = True) -> tuple[bytes, str]:
 
 
 def _forms_pattern(token: str) -> tuple[bytes, str]:
-    """_regex_scan_args for word_forms.lmdb or words.lmdb, whose keys are lemma and attribute strings as they are."""
+    """_regex_scan_args for word_forms.lmdb or the index (hits.lmdb), whose keys are lemma and attribute strings as
+    they are."""
     return _regex_scan_args(token, lambda s: s)
 
 
@@ -313,7 +315,7 @@ def _lmdb_scan_keys(txn, prefix: bytes, pattern_str: str | None = None,
                     max_results: int = 0, prefix_match: bool = False) -> list[str]:
     """Cursor-scan LMDB from prefix, return matching key strings.
 
-    Used for LEMMA/ATTR/LEMMA_ATTR expansion against words.lmdb.
+    Used for LEMMA/ATTR/LEMMA_ATTR expansion against the index (hits.lmdb).
     Values (binary hit data) are ignored; only key strings are returned.
     If pattern_str is given, keeps the keys it matches: whole, or with prefix_match (for autocomplete), at their start.
     When prefix is empty, scans whole DB bounded by max_results.
@@ -369,7 +371,7 @@ def _expand_positive(
     names=frozenset(),
     flatten_ligatures: bool = False,
 ) -> list[str]:
-    """Expand one positive token to the list of words.lmdb lookup keys: the forms of each of its variants (see
+    """Expand one positive token to the list of index lookup keys: the forms of each of its variants (see
     _variants)."""
     variants = _variants(kind, token, flatten_ligatures)
     if len(variants) == 1:
@@ -395,7 +397,7 @@ def _expand_positive_token(
     forms_env: lmdb.Environment | None = None,
     names=frozenset(),
 ) -> list[str]:
-    """Expand one positive token, as it is, to the list of words.lmdb lookup keys.
+    """Expand one positive token, as it is, to the list of index lookup keys.
 
     For TERM/QUOTE with ascii_conversion, expands via norm_word.lmdb (txn).
     Supports regex patterns (e.g. sens.*) via LMDB cursor scan.
@@ -749,7 +751,7 @@ def expand_autocomplete(kind: str, token: str, frequency_file: str, db_path: str
 
     Returns a list of matching word strings:
     - TERM/QUOTE: original word forms from norm_word.lmdb
-    - LEMMA/ATTR/LEMMA_ATTR: key strings from words.lmdb (e.g. "lemma:être")
+    - LEMMA/ATTR/LEMMA_ATTR: key strings from word_forms.lmdb, or the index (hits.lmdb) (e.g. "lemma:être")
 
     Supports regex patterns (e.g. sens.*, lemma:virt.*) via cursor + re.match. With the flatten_ligatures of the
     database's db.locals, token is completed with its ligatures as letters.
@@ -779,7 +781,7 @@ def expand_autocomplete(kind: str, token: str, frequency_file: str, db_path: str
         if not token:
             return []
         forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
-        scan_path = forms_lmdb_path if os.path.exists(forms_lmdb_path) else os.path.join(db_path, "words.lmdb")
+        scan_path = forms_lmdb_path if os.path.exists(forms_lmdb_path) else os.path.join(db_path, INDEX)
         with lmdb_env(scan_path) as scan_env:
             with scan_env.begin(buffers=True) as txn:
                 if _is_regex_pattern(token):

@@ -15,6 +15,7 @@ recently used closed first.
 The files of the words the index keeps out of LMDB (overflow words) are kept mapped with the index (mapped_file).
 """
 
+import ctypes
 import mmap
 import os
 import resource
@@ -133,10 +134,11 @@ def lmdb_env(path):
                     del _replaced[path]
 
 
-def mapped_file(path, index_path):
+def mapped_file(path, index_path, keep=False):
     """The bytes of the file at path, mapped read-only, and kept mapped as long as the LMDB index at index_path stays
     open (see lmdb_env), unless the file is replaced or changed: for the files of the words a database's index has
-    on their own. They stay readable as long as what is made of them is in use."""
+    on their own, and the small tables searches read. They stay readable as long as what is made of them is in use.
+    With keep, the file is kept in memory once mapped (see keep_in_memory)."""
     files = _identity(path)
     index_path = os.path.realpath(index_path)
     with _lock:
@@ -154,7 +156,32 @@ def mapped_file(path, index_path):
                 data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)
             except TypeError:
                 data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            if keep:
+                keep_in_memory(data)
     with _lock:
         if entry is not None and _envs.get(index_path) is entry:
             entry.mapped[path] = (files, data)
     return data
+
+
+_libc = []
+
+
+def keep_in_memory(data):
+    """Keep the pages of a read-only mapping (an mmap) in memory, as far as allowed: locked (mlock), which needs the
+    process's limit on locked memory to allow it (RLIMIT_MEMLOCK: LimitMEMLOCK for a systemd service), else at least
+    read in at once (MADV_WILLNEED). Unlocked, the page cache may drop them again."""
+    import numpy as np  # (lazy: this module is imported by processes that don't search)
+
+    try:
+        if not _libc:
+            _libc.append(ctypes.CDLL(None, use_errno=True))
+        start = np.frombuffer(data, dtype=np.uint8).ctypes.data
+        if _libc[0].mlock(ctypes.c_void_p(start), ctypes.c_size_t(len(data))) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+    try:
+        data.madvise(mmap.MADV_WILLNEED)
+    except (AttributeError, OSError, ValueError):
+        pass

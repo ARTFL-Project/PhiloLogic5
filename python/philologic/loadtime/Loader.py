@@ -4,7 +4,7 @@ Calls all parsing functions and stores data in index"""
 
 import collections
 import datetime
-import hashlib
+import heapq
 import os
 import resource
 import shutil
@@ -31,6 +31,8 @@ from tqdm import tqdm
 from philologic.Config import MakeDBConfig, MakeWebConfig
 from philologic.loadtime.PlainTextParser import PlainTextParser
 from philologic.loadtime.PostFilters import make_collocation_database, make_sql_table
+from philologic.loadtime.word_index import encoded, encoding_tables, store_index, write_sentence_tables
+from philologic.runtime.hits import INDEX, OVERFLOW_DIR, overflow_name, value_bytes
 from philologic.utils import (
     convert_entities,
     count_lines,
@@ -101,6 +103,72 @@ def merge_batch_size(file_num=1000):
     if open_files_limit != resource.RLIM_INFINITY:
         file_num = min(file_num, (open_files_limit - 64) // 2)
     return max(2, file_num)
+
+
+OVERFLOW_LIMIT = 360000000  # 36 bytes per philo_id, 10,000,000 philo_ids: more go to an overflow file
+
+
+def open_index(path):
+    """Open a new LMDB database to store index entries in"""
+    return lmdb.open(path, map_size=2 * 1024 * 1024 * 1024 * 1024, writemap=True, sync=False)  # 2TB limit
+
+
+def store_hits(txn, overflow_dir, key, philo_ids, tables, overflow_keys, sorted_keys):
+    """Store the hits of a key (bytes) of the index searches read (see runtime/hits.py), from their packed philo_ids
+    (hitlist rows, 36 bytes a hit), encoded with tables (see word_index.encoded): in the LMDB database (txn), or in a
+    file of their own (in overflow_dir) if their philo_ids would overflow the limit for LMDB values, the key then added
+    to overflow_keys; the key added to sorted_keys too if its hits were out of order (and sorted)."""
+    hits, was_sorted = encoded(key.decode("utf-8", "replace"), philo_ids, tables)
+    if was_sorted:
+        sorted_keys.append(key.decode("utf-8", "replace"))
+    if len(philo_ids) > OVERFLOW_LIMIT:
+        name = key.decode("utf-8")
+        with open(os.path.join(overflow_dir, overflow_name(name)), "wb") as overflow_file:
+            overflow_file.write(value_bytes(hits))
+        overflow_keys.append(name)
+    else:
+        txn.put(key, value_bytes(hits))
+
+
+# Bytes stored per transaction when merging index parts, plus one more value of at most OVERFLOW_LIMIT bytes:
+# without a writemap, a transaction keeps the pages it writes in memory, up to a limit
+MERGE_COMMIT_BYTES = 64 * 1024 * 1024
+
+
+def index_entries(txn, position):
+    """Entries of the database at position in the list merged by merge_indexes: for the same key, those of later
+    databases come first"""
+    for key, value in txn.cursor():
+        yield key, -position, value
+
+
+def merge_indexes(index_paths, merged_path):
+    """Store the entries of several LMDB databases in a new one, in key order. A key found in several of them gets
+    its value in the last one, as when they were all built in a single database, one after the other.
+    Stored in key order, the entries fill the new database's pages: it doesn't need compacting."""
+    envs = [lmdb.open(path, readonly=True, lock=False) for path in index_paths]
+    txns = [env.begin() for env in envs]
+    merged_env = lmdb.open(merged_path, map_size=2 * 1024 * 1024 * 1024 * 1024, sync=False)
+    entries = heapq.merge(*(index_entries(txn, position) for position, txn in enumerate(txns)))
+    txn = merged_env.begin(write=True)
+    previous_key = None
+    uncommitted_bytes = 0
+    for key, _, value in entries:
+        if key == previous_key:  # already stored, with its value in a later database
+            continue
+        if uncommitted_bytes + len(value) > MERGE_COMMIT_BYTES and uncommitted_bytes:
+            txn.commit()
+            txn = merged_env.begin(write=True)
+            uncommitted_bytes = 0
+        txn.put(key, value, append=True)
+        uncommitted_bytes += len(key) + len(value)
+        previous_key = key
+    txn.commit()
+    for read_txn, env in zip(txns, envs):
+        read_txn.abort()
+        env.close()
+    merged_env.sync(True)
+    merged_env.close()
 
 
 class Loader:
@@ -876,22 +944,27 @@ class Loader:
         cls.lemma_count = count_lines(f"{cls.workdir}/all_lemmas_sorted.lz4", lz4=True)
 
     @classmethod
-    def _write_overflow_file(cls, key, philo_ids):
-        """Write overflow data to binary file and add key to overflow set"""
-        cls.overflow_words.add(key)
-        filename = f'{hashlib.sha256(key.encode("utf-8")).hexdigest()}.bin'
-        with open(os.path.join(cls.destination, "overflow_words", filename), "wb") as overflow_file:
-            overflow_file.write(philo_ids)
-
-    @classmethod
     def build_inverted_index(cls, commit_interval=5000):
-        """Create inverted index"""
+        """Create inverted index, the one searches read (hits.lmdb, see runtime/hits.py): the hits of each word, lemma and
+        their attributes, built from the sorted files one after the other, a key's hits encoded as it is stored (see
+        store_hits) with the row of their sentence in the sentence table of the collocation arrays, which are written
+        first, then put in place by word_index.store_index."""
         print("\n### Create inverted index ###", flush=True)
-        db_env = lmdb.open(
-            f"{cls.destination}/temp_words.lmdb", map_size=2 * 1024 * 1024 * 1024 * 1024, writemap=True, sync=False
-        )  # 2TB limit
-        overflow_limit = 360000000  # 36 bytes per philo_id, 10,000,000 philo_ids
-        os.mkdir(f"{cls.destination}/overflow_words")
+        # The collocation arrays, with the attributes of words found in them (see PostFilters.make_collocation_database)
+        attributes_to_skip = (set(cls.attributes_to_skip) - {"lemma"}) | {"token", "position", "philo_type"}
+        cls.word_attributes = ["lemma"] if cls.lemma_count > 0 else []
+        colloc_dir = os.path.join(cls.destination, "collocations")
+        cls.word_attributes = make_collocation_database(cls, colloc_dir, attributes_to_skip)
+        write_sentence_tables(cls.destination, cls.workdir)
+        tables = encoding_tables(cls.destination, cls.workdir)
+        index = f"{cls.destination}/{INDEX}.tmp"  # put in place with the overflow files by word_index.store_index
+        overflow_dir = f"{cls.destination}/{OVERFLOW_DIR}.tmp"
+        db_env = open_index(index)
+        os.mkdir(overflow_dir)
+        overflow_keys, sorted_keys = [], []
+
+        def store(txn, key, philo_ids):
+            store_hits(txn, overflow_dir, key.encode("utf-8"), philo_ids, tables, overflow_keys, sorted_keys)
 
         print(f"{time.ctime()}: Creating word index...", flush=True)
         with lz4.frame.open(f"{cls.workdir}/all_words_sorted.lz4") as input_file:
@@ -909,10 +982,7 @@ class Loader:
                 word_id = struct.pack("9I", pos_0, pos_1, pos_2, pos_3, pos_4, pos_5, pos_8, pos_6, pos_7)
                 if word != current_word:
                     if current_word is not None:
-                        if len(philo_ids) > overflow_limit:
-                            cls._write_overflow_file(current_word, philo_ids)
-                        else:
-                            txn.put(current_word.encode("utf-8"), philo_ids)
+                        store(txn, current_word, philo_ids)
                         count += 1
                         if count % commit_interval == 0:
                             txn.commit()
@@ -923,10 +993,7 @@ class Loader:
 
             # Commit any remaining words
             if philo_ids:
-                if len(philo_ids) > overflow_limit:
-                    cls._write_overflow_file(current_word, philo_ids)
-                else:
-                    txn.put(current_word.encode("utf-8"), philo_ids)
+                store(txn, current_word, philo_ids)
                 count += 1
             txn.commit()
         print(f"{time.ctime()}: Stored {cls.word_count} words in {count} entries.", flush=True)
@@ -946,10 +1013,7 @@ class Loader:
                     lemma_id = struct.pack("9I", pos_0, pos_1, pos_2, pos_3, pos_4, pos_5, pos_8, pos_6, pos_7)
                     if lemma != current_lemma:
                         if current_lemma is not None:
-                            if len(philo_ids) > overflow_limit:
-                                cls._write_overflow_file(f"lemma:{current_lemma}", philo_ids)
-                            else:
-                                txn.put(f"lemma:{current_lemma}".encode("utf-8"), philo_ids)
+                            store(txn, f"lemma:{current_lemma}", philo_ids)
                             count += 1
                             if count % commit_interval == 0:
                                 txn.commit()
@@ -959,10 +1023,7 @@ class Loader:
                     philo_ids += lemma_id
                 # Commit any remaining lemmas
                 if philo_ids:
-                    if len(philo_ids) > overflow_limit:
-                        cls._write_overflow_file(f"lemma:{current_lemma}", philo_ids)
-                    else:
-                        txn.put(f"lemma:{current_lemma}".encode("utf-8"), philo_ids)
+                    store(txn, f"lemma:{current_lemma}", philo_ids)
                     count += 1
                 txn.commit()
             print(f"{time.ctime()}: Stored {cls.lemma_count} lemmas in {count} entries.", flush=True)
@@ -988,10 +1049,7 @@ class Loader:
                             for attribute, attribute_dict in word_attributes.items():
                                 for attribute_value, philo_ids in attribute_dict.items():
                                     key = f"{current_word}:{attribute}:{attribute_value}"
-                                    if len(philo_ids) > overflow_limit:
-                                        cls._write_overflow_file(key, philo_ids)
-                                    else:
-                                        txn.put(key.encode("utf-8"), philo_ids)
+                                    store(txn, key, philo_ids)
                                     count += 1
                                     if count % commit_interval == 0:
                                         txn.commit()
@@ -1007,10 +1065,7 @@ class Loader:
                 for attribute, attribute_dict in word_attributes.items():
                     for attribute_value, philo_ids in attribute_dict.items():
                         key = f"{current_word}:{attribute}:{attribute_value}"
-                        if len(philo_ids) > overflow_limit:
-                            cls._write_overflow_file(key, philo_ids)
-                        else:
-                            txn.put(key.encode("utf-8"), philo_ids)
+                        store(txn, key, philo_ids)
                         count += 1
                 txn.commit()
             print(f"{time.ctime()}: Stored {count} word attributes.", flush=True)
@@ -1038,10 +1093,7 @@ class Loader:
                             for attribute, attribute_dict in word_attributes.items():
                                 for attribute_value, philo_ids in attribute_dict.items():
                                     key = f"lemma:{current_word}:{attribute}:{attribute_value}"
-                                    if len(philo_ids) > overflow_limit:
-                                        cls._write_overflow_file(key, philo_ids)
-                                    else:
-                                        txn.put(key.encode("utf-8"), philo_ids)
+                                    store(txn, key, philo_ids)
                                     count += 1
                                     if count % commit_interval == 0:
                                         txn.commit()
@@ -1057,26 +1109,20 @@ class Loader:
                 for attribute, attribute_dict in word_attributes.items():
                     for attribute_value, philo_ids in attribute_dict.items():
                         key = f"lemma:{current_word}:{attribute}:{attribute_value}"
-                        if len(philo_ids) > overflow_limit:
-                            cls._write_overflow_file(key, philo_ids)
-                        else:
-                            txn.put(key.encode("utf-8"), philo_ids)
+                        store(txn, key, philo_ids)
                         count += 1
                 txn.commit()
             print(f"{time.ctime()}: Stored {count} lemma word attributes.", flush=True)
 
-        print(f"{time.ctime()}: Optimizing word index for space...", flush=True)
-        os.mkdir(f"{cls.destination}/words.lmdb")
         db_env.sync(True)  # Ensure all data is written to disk
         db_env.close()
-        # Reopen env without writemap to compact the database
-        src_env = lmdb.open(
-            f"{cls.destination}/temp_words.lmdb",
-            readonly=True,
-        )
-        src_env.copy(f"{cls.destination}/words.lmdb", compact=True)
-        src_env.close()
-        os.system(f"rm -rf {cls.destination}/temp_words.lmdb")
+        cls.overflow_words.update(overflow_keys)
+        if sorted_keys:
+            shown = ", ".join(sorted_keys[:20]) + (" ..." if len(sorted_keys) > 20 else "")
+            print(f"{time.ctime()}: {len(sorted_keys)} keys whose hits were out of order, sorted: {shown}", flush=True)
+        print(f"{time.ctime()}: Storing the word index...", flush=True)
+        stored = store_index(cls.destination, cls.cores, cls.overflow_words, index, overflow_dir)
+        print(f"{time.ctime()}: Stored the word index: {stored}", flush=True)
 
         # Create a lemma lookup table where keys are philo_ids as bytes and values are lemmas in the form lemma:word
         if cls.lemma_count > 0:
@@ -1155,25 +1201,7 @@ class Loader:
             else:
                 f(cls)
 
-        # Set up sentences database
-        # We need to find which word attributes were found in the collection
-        attributes_to_skip = list(cls.attributes_to_skip)
-        attributes_to_skip.remove("lemma")
-        attributes_to_skip = set(attributes_to_skip)
-        attributes_to_skip.update({"token", "position", "philo_type"})
-        word_attributes = set()
-        if cls.has_attributes is True:
-            with lz4.frame.open(f"{cls.workdir}/all_words_sorted.lz4") as input_file:
-                for line in input_file:
-                    line = line.decode("utf-8")
-                    _, _, _, attributes = line.split("\t", 3)
-                    word_attributes.update(loads(attributes).keys())
-        if cls.lemma_count > 0:
-            word_attributes.add("lemma")
-        cls.word_attributes = list(word_attributes.difference(attributes_to_skip))
-
-        colloc_destination = os.path.join(cls.destination, "collocations")
-        make_collocation_database(cls, colloc_destination)
+        # (The collocation arrays were written with the index, see build_inverted_index)
 
         if extra_filters:
             print("Running the following additional filters:")
