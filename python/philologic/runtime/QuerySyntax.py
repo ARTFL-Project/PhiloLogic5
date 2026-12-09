@@ -8,9 +8,9 @@ YEAR_MONTH = re.compile(r"^(\d+)-(\d+)\Z")
 YEAR = re.compile(r"^(\d+)\Z")
 
 patterns = [
-    ("LEMMA_ATTR", r'lemma:[^\-|\s"]+:[^\-|\s"]+'),
-    ("LEMMA", r'lemma:[^\-|\s"]+'),
-    ("ATTR", r'[^\-|\s"]+:[^\-|\s"]+'),
+    ("LEMMA_ATTR", r'lemma:[^|\s"]+:[^|\s"]+'),  # with the hyphens of lemmas and attributes (lemma:peut-être)
+    ("LEMMA", r'lemma:[^|\s"]+'),
+    ("ATTR", r'[^\-|\s"]+:[^|\s"]+'),
     ("QUOTE", r'".+?"'),
     ("QUOTE", r'".+'),
     ("NOT", "NOT"),
