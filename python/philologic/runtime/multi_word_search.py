@@ -11,6 +11,7 @@ import io
 import mmap
 import os
 import tempfile
+import threading
 import time
 
 import numba
@@ -19,6 +20,17 @@ from numba import types
 from numba.core import cgutils
 from numba.extending import intrinsic
 
+from philologic.runtime.attribute_terms import (
+    Term,
+    TermScan,
+    _count,
+    _rows,
+    _scan,
+    attribute_term,
+    hit_rows,
+    intersect,
+    term_table,
+)
 from philologic.runtime.hits import (
     BYTE,
     PAGE,
@@ -28,6 +40,7 @@ from philologic.runtime.hits import (
     ROW_SHIFT,
     SENT,
     DIVISION,
+    Hits,
     bytes_into,
     derived_value,
     doc_from,
@@ -42,6 +55,7 @@ from philologic.runtime.hits import (
     layouts,
     load_u64,
     locations_at,
+    no_hits,
     rows_at,
     set_skips,
     skip_at,
@@ -57,10 +71,13 @@ from philologic.runtime.Query import (
     EARLY_FLUSH_HITS,
     _load_word_arrays,
     _partial_merge_first_n,
+    _words_hits,
     get_word_groups,
     merge_order,
     search_word,
+    write_total,
 )
+from philologic.runtime.word_properties import property_names
 
 
 def _write_hits(output_file, hits):
@@ -132,13 +149,22 @@ class _Forms:
         self.state = np.zeros(3 + len(group_arrays), dtype=np.int64)
         self.restart()
 
-    def restart(self):
-        """Back to the first hits of every form, to search documents from the first"""
+    def restart(self, docs=None):
+        """Back to the first hits of every form, to search documents from the first (those of docs, sorted ids, if not
+        None: the kernels are given them, see _search_docs_in_order)"""
         self.cursors[:] = self.firsts
         self.heaps[:] = 0
         self.state[:] = 0
         self.state[-1] = -1
         _start_heaps(self.lay, self.cursors, self.group_start, self.heaps, self.state, self.starts)
+
+    def more(self):
+        """Whether the forms have hits in more documents once the kernels are done with them (see AttributeForms)"""
+        return False
+
+    def last_doc(self):
+        """The last document with hits of the forms"""
+        return _last_doc(self.lay, self.starts)
 
     def kernel_args(self):
         """What the kernels take of the forms, first"""
@@ -146,19 +172,135 @@ class _Forms:
                 self.division_ids)
 
 
+class AttributeForms(_Forms):
+    """_Forms of word groups with terms of word properties alone (see attribute_terms): a form for each, whose hits are
+    made a part of the documents at a time (see attribute_terms.TermScan), as many as a kernel call's rows of one word
+    at most, in the documents of the corpus, and in the sentences of the hits of the rarest group of words (in their
+    documents for objects larger than a sentence: cooc_slice < 6), if there is one with fewer hits than the database
+    has sentences. The kernels go through a part, then the next (see more). group_items are the Hits of each word of
+    each group, and the (name, value) pairs of each term, in their order (see _group_items)."""
+
+    def __init__(self, db_path, group_items, small_tables, cooc_slice=6, corpus=None):
+        terms, self.term_slots, group_arrays = [], [], []
+        for items in group_items:
+            arrays = []
+            for item in items:
+                if not isinstance(item, Hits):
+                    self.term_slots.append(sum(map(len, group_arrays)) + len(arrays))
+                    terms.append(item)
+                    item = no_hits()  # (until the first part)
+                arrays.append(item)
+            group_arrays.append(arrays)
+        bounds = np.cumsum([0] + [len(arrays) for arrays in group_arrays])
+        self.term_groups = sorted({int(np.searchsorted(bounds, f, "right")) - 1 for f in self.term_slots})
+        word_groups = [g for g in range(len(group_arrays)) if g not in self.term_groups]
+        self.word_groups = word_groups
+        # the words of groups with terms, which go as far as the documents of the part only: the kernels would go
+        # through later ones without the hits of the terms there (their keys, all, and their number)
+        self.bounded = [
+            (f, hits.data[1 : 1 + hits.n], hits.n)
+            for g in self.term_groups
+            for f, hits in enumerate(group_arrays[g], start=int(bounds[g]))
+            if f not in self.term_slots
+        ]
+        self.scan = TermScan(db_path, terms, EARLY_FLUSH_HITS, len(_batch(ROW_COLUMNS)))
+        self.ranges = self.scan.all_rows()
+        if word_groups:
+            rarest = min(word_groups, key=lambda g: sum(len(hits) for hits in group_arrays[g]))
+            if sum(len(hits) for hits in group_arrays[rarest]) < self.scan.n_rows:  # (else in most sentences)
+                self.ranges = hit_rows(group_arrays[rarest], small_tables[0], cooc_slice < 6)
+        if corpus is not None:
+            self.ranges = intersect(self.ranges, self.scan.doc_rows(np.unique(corpus[:, 0])))
+        super().__init__(group_arrays, small_tables)
+        if word_groups:
+            self.rare = rarest
+
+    def restart(self, docs=None):
+        """Back to the first hits of every form, those of the terms in the first part of the documents (of docs, sorted
+        ids, if not None)"""
+        self.scan.start(self.ranges if docs is None else intersect(self.ranges, self.scan.doc_rows(docs)))
+        self._fill()
+        super().restart()
+
+    def _fill(self):
+        """The hits of the terms in the next part of the documents, as those of their forms: False if no document is
+        left (they have none then)"""
+        parts = self.scan.next()
+        for t, f in enumerate(self.term_slots):
+            hits = no_hits() if parts is None else hits_of(*parts[t])
+            self.arrays[f] = hits
+            self.lay[:, f] = layouts(np.array([hits.data.ctypes.data], dtype=np.int64))[:, 0]
+            self.firsts[f] = self.cursors[f] = 0
+        end = self.scan.end_key
+        for f, keys, n in self.bounded:
+            self.lay[0, f] = n if end is None else np.searchsorted(keys, np.uint64(end))
+        return parts is not None
+
+    def more(self):
+        """Whether the terms have hits in more documents, the kernels done with those of the part before: their forms
+        have them then, in their groups' heaps"""
+        if any(self.state[2 + g] == 0 for g in self.word_groups):  # (a group of words has no hits left)
+            return False
+        if not self._fill():
+            return False
+        for g in self.term_groups:
+            _group_heap(self.lay, self.cursors, self.group_start, self.heaps, self.state, self.starts, g)
+        return True
+
+    def last_doc(self):
+        return len(self.starts) - 2
+
+
+def _group_items(db_path, txn, word_groups, overflow_words, corpus, exclusions):
+    """The hits of each word of each group of the .terms file (see Query._words_hits, those with some), and each term
+    of word properties alone (attribute_terms.Term: with the forms its group excludes, exclusions, see
+    term_expansion.expand_query_not), in their order (with a corpus, the words in merge order, as searches have them
+    then, and the terms after them); None if the groups have no such term"""
+    names = property_names(db_path)
+    terms = [[attribute_term(word, names) for word in words] for words in word_groups]
+    if not any(pairs for group in terms for pairs in group):
+        return None
+    group_items = []
+    for words, group, excluded in zip(word_groups, terms, exclusions):
+        words_hits = iter(_words_hits(db_path, txn, [w for w, pairs in zip(words, group) if not pairs], overflow_words))
+        items = []
+        for pairs in group:
+            if pairs:
+                items.append(Term(pairs, frozenset(excluded)))
+            elif (hits := next(words_hits)) is not None:
+                items.append(hits)
+        if corpus is not None:
+            words_hits = [item for item in items if isinstance(item, Hits)]
+            items = merge_order(words_hits) + [item for item in items if not isinstance(item, Hits)]
+        group_items.append(items)
+    return group_items
+
+
 @numba.jit(nopython=True, cache=True, nogil=True)
 def _start_heaps(lay, cursors, group_start, heaps, state, starts):
-    """Each group's heap of its forms by their first document (then form): sorted, which a heap may be"""
+    """Each group's heap of its forms by their first document (then form): see _group_heap"""
     for g in range(len(group_start) - 1):
-        first, last = group_start[g], group_start[g + 1]
-        docs = np.empty(last - first, dtype=np.int64)
-        for f in range(first, last):
-            docs[f - first] = doc_of(starts, key_at(lay, f, cursors[f]))
-        order = np.argsort(docs, kind="mergesort")  # (stable: the forms of a document in their order)
-        for i in range(last - first):
-            heaps[0, first + i] = docs[order[i]]
-            heaps[1, first + i] = first + order[i]
-        state[2 + g] = last - first
+        _group_heap(lay, cursors, group_start, heaps, state, starts, g)
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _group_heap(lay, cursors, group_start, heaps, state, starts, g):
+    """Group g's heap of its forms with hits left (from their cursor), by the document of their next hit (then form):
+    sorted, which a heap may be"""
+    first, last = group_start[g], group_start[g + 1]
+    docs = np.empty(last - first, dtype=np.int64)
+    forms = np.empty(last - first, dtype=np.int64)
+    m = 0
+    for f in range(first, last):
+        if cursors[f] < lay[0, f]:
+            docs[m] = doc_of(starts, key_at(lay, f, cursors[f]))
+            forms[m] = f
+            m += 1
+    order = np.argsort(docs[:m], kind="mergesort")  # (stable: the forms of a document in their order)
+    for i in range(m):
+        heaps[0, first + i] = docs[order[i]]
+        heaps[1, first + i] = forms[order[i]]
+    state[2 + g] = m
 
 
 def _corpus_arrays(corpus):
@@ -197,7 +339,7 @@ def _search_docs(output_file, kernel, forms, corpus, out_cols, *args, pending=()
         out, n, done, *pending = kernel(*forms.kernel_args(), *corpus, out, want, *args, *pending)
         _write_hits(output_file, out[:n])
         written += n
-        if done:
+        if done and not forms.more():
             return
 
 
@@ -222,7 +364,7 @@ def _search_docs_in_order(output_file, kernel, forms, corpus, out_cols, args, pe
     through the hits of each form again, and to and fro, which for words of many forms takes longer than all."""
     docs, word_counts = doc_order
     if corpus is None:
-        last = _last_doc(forms.lay, forms.starts)
+        last = forms.last_doc()
         others = np.setdiff1d(np.arange(1, last + 1, dtype=np.uint32), docs)
     else:
         corpus_docs = np.unique(corpus[:, 0])
@@ -252,7 +394,7 @@ def _search_docs_in_order(output_file, kernel, forms, corpus, out_cols, args, pe
             end = max(start + 1, int(np.searchsorted(words_before, words_before[start] + limit, "right")) - 1)
             end = min(end, len(docs))
         window = docs[start:end]
-        forms.restart()
+        forms.restart(np.sort(window))
         corpus_arrays = _window_corpus(np.sort(window), corpus)
         window_found = 0
         if len(window) == 1:  # as found
@@ -266,12 +408,20 @@ def _search_docs_in_order(output_file, kernel, forms, corpus, out_cols, args, pe
                 )
                 _write_hits(output_file, out[:n])
                 window_found += n
-                if done:
+                if done and not forms.more():
                     break
         else:  # all at once (in out, grown if need be), then in doc_order
             everything = 1 << 62
-            out, n, done, *_ = kernel(*forms.kernel_args(), *corpus_arrays, out, everything, *args, *pending)
-            hits = _in_window_order(out[:n], window, head)
+            found_parts = []
+            while True:
+                out, n, done, *_ = kernel(*forms.kernel_args(), *corpus_arrays, out, everything, *args, *pending)
+                found_parts.append(out[:n])
+                if not forms.more():
+                    break
+                found_parts[-1] = found_parts[-1].copy()  # (out is filled again)
+            hits = _in_window_order(
+                found_parts[0] if len(found_parts) == 1 else np.concatenate(found_parts), window, head
+            )
             _write_hits(output_file, hits)
             window_found += len(hits)
             out = _batch(out_cols) if len(out) > batch else out
@@ -288,7 +438,7 @@ def _write_rest_in_order(output_file, kernel, forms, corpus, out_cols, args, pen
     of their ids, a batch at a time (out) into a temporary file next to output_file's, then copied from it document
     after document, each after the hits of head in it. The temporary file holds as many as output_file may (see
     HitlistWriter)."""
-    forms.restart()
+    forms.restart(np.sort(docs))
     corpus_arrays = _window_corpus(np.sort(docs), corpus)
     name = getattr(output_file, "name", None)
     with tempfile.TemporaryFile(dir=os.path.dirname(name) if isinstance(name, str) else None) as found:
@@ -305,12 +455,13 @@ def _write_rest_in_order(output_file, kernel, forms, corpus, out_cols, args, pen
                 doc_ids.append(col[np.append(0, ends[:-1])].astype(np.int64))
                 doc_ends.append(rows + ends.astype(np.int64))
                 rows += n
-            if done:
+            if done and not forms.more():
                 break
         found.flush()
         doc_ids = np.concatenate(doc_ids) if doc_ids else np.empty(0, np.int64)
         doc_ends = np.concatenate(doc_ends) if doc_ends else np.empty(0, np.int64)
-        last = np.append(doc_ids[1:] != doc_ids[:-1], True)  # (a document's hits over batches: where they end)
+        # (a document's hits over batches: where they end; none if none was found)
+        last = np.append(doc_ids[1:] != doc_ids[:-1], True)[: len(doc_ids)]
         doc_ids, doc_ends = doc_ids[last], doc_ends[last]
         doc_starts = np.concatenate([[0], doc_ends[:-1]]).astype(np.int64)
         index = np.minimum(np.searchsorted(doc_ids, docs), max(0, len(doc_ids) - 1))
@@ -2066,34 +2217,73 @@ def search_forms(output_file, arrays, corpus, tables, doc_order=None, head=None)
     )
 
 
-def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None):
+def search_terms(db_path, hitlist_filename, words, overflow_words, corpus=None, doc_order=None, excluded=()):
+    """Query.search_word for the words of the .terms file (words) if some are terms of word properties alone (see
+    attribute_terms), without the words of the forms excluded (see _group_items): one term's hits as they are made,
+    their number counted meanwhile (see Query.write_total), without a corpus or doc_order; else as those of the forms
+    of a word (see search_forms). False if none is such a term."""
+    with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
+        group_items = _group_items(db_path, txn, [words], overflow_words, corpus, [excluded])
+        if group_items is None:
+            return False
+        items = group_items[0]
+        with hitlist_writer(hitlist_filename) as output_file:
+            if len(items) == 1 and corpus is None and doc_order is None:
+                scan = TermScan(db_path, items, EARLY_FLUSH_HITS, len(_batch(ROW_COLUMNS)))
+                counter = threading.Thread(target=lambda: write_total(hitlist_filename, scan.count()), daemon=True)
+                counter.start()
+                try:
+                    while (parts := scan.next()) is not None:
+                        output_file.write(scan.rows(*parts[0]))
+                        output_file.flush()
+                finally:
+                    counter.join()
+            else:
+                forms = AttributeForms(db_path, group_items, tables(db_path), corpus=corpus)
+                _search_docs(output_file, _one_group_docs, forms, corpus, ROW_COLUMNS, doc_order=doc_order)
+    return True
+
+
+def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=None):
     """Phrase searches: a word of each group of the query one after the other, in order, in a sentence. The documents
-    in doc_order if any (see _search_docs_in_order)."""
+    in doc_order if any (see _search_docs_in_order). With attributes, the forms each group excludes (see
+    Query._run_search), the groups may have terms of word properties alone (see attribute_terms)."""
     word_groups = get_word_groups(f"{hitlist_filename}.terms")
     if len(word_groups) <= 1:
-        search_word(db_path, hitlist_filename, overflow_words, corpus=corpus, doc_order=doc_order)
+        search_word(
+            db_path, hitlist_filename, overflow_words, corpus=corpus, doc_order=doc_order, attributes=attributes
+        )
         return
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
-        group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
-        if not all(group_arrays):
-            return
-        if corpus is not None:  # (those of the forms of a group at the same byte offset in the order they were merged)
-            group_arrays = [merge_order(arrays) for arrays in group_arrays]
+        group_items = (
+            _group_items(db_path, txn, word_groups, overflow_words, corpus, attributes) if attributes else None
+        )
+        if group_items is not None:
+            if not all(group_items):
+                return
+            forms = AttributeForms(db_path, group_items, tables(db_path), corpus=corpus)
+        else:
+            group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
+            if not all(group_arrays):
+                return
+            if corpus is not None:  # (those of the forms of a group at the same byte offset in their merge order)
+                group_arrays = [merge_order(arrays) for arrays in group_arrays]
+            forms = _Forms(group_arrays, tables(db_path))
         out_cols = ROW_COLUMNS + 2 * (len(word_groups) - 1)
         with hitlist_writer(hitlist_filename, hit_bytes=4 * out_cols) as output_file:
-            _search_docs(
-                output_file, _phrase_docs, _Forms(group_arrays, tables(db_path)), corpus, out_cols, doc_order=doc_order
-            )
+            _search_docs(output_file, _phrase_docs, forms, corpus, out_cols, doc_order=doc_order)
 
 
 def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, corpus=None, level=None,
-                         max_distance=0, exact_distance=False, phrases=None, doc_order=None, limit=None):
+                         max_distance=0, exact_distance=False, phrases=None, doc_order=None, limit=None,
+                         attributes=None):
     """Search for a word of each group of the query in a text object (level: the sentence, or the paragraph), in query
     order with cooc_order, and with max_distance, whose span, from the first word to the last, is at most max_distance
     words (with exact_distance, exactly). n groups side by side span n - 1. phrases are the number of word groups of
     each term of the query (see Query.phrase_lengths), if any is a phrase: a phrase is one term, one word of the
     span. The documents in doc_order if any (see _search_docs_in_order). The hits take limit bytes at most, if not
-    None: past it, the search stops, raising TooManyResults (see HitlistWriter)."""
+    None: past it, the search stops, raising TooManyResults (see HitlistWriter). With attributes, the forms each group
+    excludes (see Query._run_search), the groups may have terms of word properties alone (see attribute_terms)."""
     word_groups = get_word_groups(f"{hitlist_filename}.terms")
     cooc_slice = 6 if level in (None, "sent") else 5
     n_groups = len(word_groups)
@@ -2111,11 +2301,18 @@ def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, 
 
     # Keep transaction open for the entire processing to use zero-copy views
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
-        group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
+        group_items = _group_items(db_path, txn, word_groups, overflow_words, None, attributes) if attributes else None
+        if group_items is None:
+            group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
         with hitlist_writer(hitlist_filename, limit, 4 * out_cols) as output_file:
-            if not all(group_arrays):
-                return
-            forms = _Forms(group_arrays, tables(db_path))
+            if group_items is not None:
+                if not all(group_items):
+                    return
+                forms = AttributeForms(db_path, group_items, tables(db_path), cooc_slice, corpus)
+            else:
+                if not all(group_arrays):
+                    return
+                forms = _Forms(group_arrays, tables(db_path))
             if n_groups == 2 and not phrase_words:
                 _search_docs(
                     output_file, _two_groups_docs, forms, corpus, out_cols, cooc_slice, cooc_order, max_distance,
@@ -2172,3 +2369,28 @@ def warm_up():
     derived = index_hits(values.get, "b")
     rows_at(hits_layout(derived), 0, 0, 4, division_ids, np.empty((4, ROW_COLUMNS), dtype=np.uint32), 0)
     _partial_merge_first_n([derived, second], EARLY_FLUSH_HITS, starts)
+    # (terms of word properties alone, from the read-only arrays of the collocations: see attribute_terms)
+    sentences = np.array([[1, 1, 0, 0, 1, 1]], dtype=np.uint32)
+    offsets, pages = np.array([0, 4], dtype=np.uint64), np.zeros(1, dtype=np.int64)
+    token_bytes, page_ids = 10 * np.arange(4, dtype=np.uint32), np.zeros(1, dtype=np.uint32)
+    column = np.zeros(4, dtype=np.uint32)
+    for array in (sentences, offsets, pages, token_bytes, page_ids, column):
+        array.setflags(write=False)
+    ranges = intersect(np.array([[0, 1]], dtype=np.int64), np.array([[0, 1]], dtype=np.int64))
+    masks = np.ones(1, dtype=np.bool_)
+    table = term_table(
+        np.array([column.ctypes.data], dtype=np.int64), masks, np.zeros((2, 1), dtype=np.int64),
+        np.zeros((0, 1), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    )
+    terms = np.int64(table.ctypes.data)
+    for one in (True, False):
+        term_keys, term_fields, *_ = _scan(
+            ranges, 0, 0, 1, starts, division_ids, sentences, offsets, token_bytes, pages, page_ids, terms, one,
+            column, masks
+        )
+        _count(np.int64(0), np.int64(4), terms, one, column, masks)
+    _rows(term_keys, term_fields, division_ids)
+    forms = _Forms([[first], [second]], small_tables)
+    _group_heap(forms.lay, forms.cursors, forms.group_start, forms.heaps, forms.state, forms.starts, 0)
+    for hits_list in ([index_hits(values.get, "a")], [first, second]):  # (one word's keys read-only, as the index's)
+        hit_rows(hits_list, starts, False)

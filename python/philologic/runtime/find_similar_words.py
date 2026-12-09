@@ -6,8 +6,10 @@ import hashlib
 import os
 
 from Levenshtein import ratio
+from philologic.runtime.attribute_terms import attribute_term
 from philologic.runtime.Query import get_word_groups, rewrite_terms_file, split_terms
 from philologic.runtime.QuerySyntax import group_terms, parse_query
+from philologic.runtime.word_properties import property_names
 from unidecode import unidecode
 
 
@@ -38,17 +40,22 @@ def group_exclusion(group):
 
 def get_all_words(db, request, query_groups):
     """The words of each query group, normalized as in the word frequencies: those it expands to, or for a group
-    that expands to none, as a misspelled word does, its own tokens."""
+    that expands to none, as a misspelled word does, its own tokens; its terms of word properties alone (pos:ADJ) as
+    they are, which have no spelling to be near."""
     words = request["q"].replace('"', "")
     hits = db.query(words)
     hits.finish()
     terms_file = f"{hits.filename}.terms"
     if not os.path.exists(terms_file):  # removed by the hitlist cleanup, from a cached search
         rewrite_terms_file(db, words, hits.filename)
+    names = property_names(db.path)
     word_groups = []
     for group, expanded in zip(query_groups, get_word_groups(terms_file)):
         normalized_group = []
         for word in expanded or group_tokens(group):
+            if attribute_term(word, names):
+                normalized_group.append(word)
+                continue
             word = word.lower()
             if db.locals.ascii_conversion is True:
                 word = unidecode(word)
@@ -72,7 +79,10 @@ def find_similar_words(db, config, request):
     query_groups = get_query_groups(db, request)
     word_groups = get_all_words(db, request, query_groups)
     file_path = os.path.join(config.db_path, "data/frequencies/normalized_word_frequencies")
-    new_query_groups = [set([]) for i in word_groups]
+    # A group's terms of word properties alone are kept as they are, its words get their similar words
+    names = property_names(db.path)
+    new_query_groups = [{word for word in group if attribute_term(word, names)} for group in word_groups]
+    word_groups = [[word for word in group if not attribute_term(word, names)] for group in word_groups]
     with open(file_path, encoding="utf8") as fh:
         for line in fh:
             line = line.strip()

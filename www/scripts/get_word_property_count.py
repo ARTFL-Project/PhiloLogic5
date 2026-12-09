@@ -1,39 +1,96 @@
 import io
 import os
+import re
 import sys
 
+from philologic.runtime.attribute_terms import attribute_term
 from philologic.runtime.DB import DB
 from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hits import OVERFLOW_DIR, index_path, overflow_count, overflow_name, rows, stored_count, tables
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.Query import filter_philo_ids, get_word_array, split_terms
-from philologic.runtime.QuerySyntax import group_terms, parse_query
-from philologic.runtime.term_expansion import expand_query_not
+from philologic.runtime.QuerySyntax import group_terms, parse_query, quoted_text
+from philologic.runtime.term_expansion import _is_regex_pattern, expand_query_not
+from philologic.runtime.word_properties import property_names, split_properties, value_counts, value_ids
 
 OBJECT_LEVEL = {"doc": 6, "div1": 5, "div2": 4, "div3": 3, "para": 2, "sent": 1}
 OBJ_DICT = {"doc": 1, "div1": 2, "div2": 3, "div3": 4, "para": 5, "sent": 6, "word": 7}
 
 # Term kinds that can carry a word property, and the kind they become once they do
-PROPERTY_KINDS = {"TERM": "ATTR", "QUOTE": "ATTR", "LEMMA": "LEMMA_ATTR"}
+PROPERTY_KINDS = {"TERM": "ATTR", "QUOTE": "QUOTE", "LEMMA": "LEMMA_ATTR"}
 
 
 def with_property(group, word_property, value):
     """Rewrite a single-word term group so that each of its terms carries word_property=value.
 
     `love | light` becomes `love:pos:NOUN | light:pos:NOUN`, `lemma:love` becomes `lemma:love:pos:NOUN`
-    and a quoted word, which stands for that exact form, becomes `love:pos:NOUN`. Returns None if the
-    group can't be broken down by a property, e.g. because it already specifies one.
+    and a quoted word, which stands for that exact form, becomes `"love:pos:NOUN"`, that form with it. Returns None if
+    the group can't be broken down by a property, e.g. because it already specifies one.
     """
     rewritten = []
     for kind, token in group:
         if kind in ("OR", "NOT"):
             rewritten.append((kind, token))
         elif kind in PROPERTY_KINDS:
-            word = token.strip('"')
-            rewritten.append((PROPERTY_KINDS[kind], f"{word}:{word_property}:{value}"))
+            word = f"{quoted_text(token) if kind == 'QUOTE' else token}:{word_property}:{value}"
+            rewritten.append((PROPERTY_KINDS[kind], f'"{word}"' if kind == "QUOTE" else word))
         else:
             return None
     return rewritten
+
+
+def term_properties(kind, token, names):
+    """The word of a term of a query (None for a term of properties alone, pos:NOUN) and the (name, value) pairs of
+    word properties it has (names: those of the database): love, [(pos, NOUN)] for love:pos:NOUN"""
+    text = quoted_text(token) if kind == "QUOTE" else token
+    pairs = attribute_term(text, names)
+    return (None, pairs) if pairs else split_properties(text, names)
+
+
+def has_properties(group, names):
+    """Whether a term of a single-word group has word properties already: the index has no keys of its words with
+    one more, so its hits are counted by value from the hits themselves (see counts_from_hits)"""
+    return any(kind not in ("OR", "NOT") and term_properties(kind, token, names)[1] for kind, token in group)
+
+
+def with_value(group, word_property, value, names, ids):
+    """The query of the hits of a single-word group whose word has word_property=value (ids: the ids of its values,
+    see word_properties.value_ids), for a group a term of which has properties already (see has_properties): each term
+    gets it (pos:NOUN:tag:NC, love:pos:NOUN:tag:NC), or has it instead of a regex of it (pos:ADJ for pos:A.*), but
+    those with another value of it, which have no such hits; quoted terms stay quoted, exact forms, and the words the
+    group excludes (NOT) as they are"""
+    terms, excluded = [], []
+    for kind, token in group:
+        if excluded or kind == "NOT":
+            excluded.append(token)
+            continue
+        if kind == "OR":
+            continue
+        word, pairs = term_properties(kind, token, names)
+        has = dict(pairs).get(word_property)
+        if has is None:
+            pairs = pairs + [(word_property, value)]
+        elif has != value and (has in ids or not _is_regex_pattern(has) or not re.fullmatch(has, value)):
+            continue  # (as attribute_terms._value_mask reads values)
+        parts = [word] if word is not None else []
+        term = ":".join(parts + [f"{name}:{value if name == word_property else v}" for name, v in pairs])
+        terms.append(f'"{term}"' if kind == "QUOTE" else term)
+    return " ".join([" | ".join(terms)] + excluded)
+
+
+def counts_from_hits(db, request, group, word_property, values, names):
+    """The hits of the query (a single-word group, in the metadata corpus if any) whose word has each of values of
+    word_property, counted from its hits, as the counts of get_word_property_count give them"""
+    if word_property not in names:
+        return []
+    hits = db.query(request.q, request["method"], request["arg"], raw_results=True, **request.metadata)
+    counts = value_counts(db.path, hits.read_array(), word_property)
+    ids = value_ids(db.path, word_property)
+    return [
+        {"label": value, "count": int(counts[ids[value]]), "q": with_value(group, word_property, value, names, ids)}
+        for value in values
+        if value in ids and counts[ids[value]] > 0
+    ]
 
 
 def index_keys(db, group):
@@ -115,6 +172,31 @@ def get_corpus(db, request):
     return corpus.read_array(), False
 
 
+def counts_from_index(db, request, group, word_property, values):
+    """The hits of the query (a single-word group of words without properties, in the metadata corpus if any) whose
+    word has each of values of word_property, as the counts of get_word_property_count give them"""
+    word_property_count = []
+    groups = {value: with_property(group, word_property, value) for value in values}
+
+    # Counting hits per property value needs no search: the count is the number each key's stored
+    # value starts with, optionally filtered against the metadata corpus.
+    corpus, empty_corpus = get_corpus(db, request)
+    if not empty_corpus and None not in groups.values():
+        keys = {value: index_keys(db, group) for value, group in groups.items()}
+        overflow_words = db.locals.overflow_words
+        with lmdb_env(index_path(db.path)) as env, env.begin(buffers=True) as txn:
+            for value, group in groups.items():
+                query = " ".join(token for _, token in group)
+                try:
+                    count = count_hits(txn, keys[value], overflow_words, db.path, corpus)
+                except Exception as e:
+                    print(f"Exception occurred during processing {query}: {e}", file=sys.stderr)
+                    continue
+                if count > 0:
+                    word_property_count.append({"label": value, "count": count, "q": query})
+    return word_property_count
+
+
 def get_word_property_count(request, config):
     """Get word property count"""
     db = DB(config.db_path + "/data/")
@@ -131,24 +213,15 @@ def get_word_property_count(request, config):
         if request.word_property not in config.word_attributes:
             raise BadRequest(f"{request.word_property!r} is no word property of this database")
         possible_word_properties = config.word_attributes[request.word_property]
-        groups = {value: with_property(split[0], request.word_property, value) for value in possible_word_properties}
-
-        # Counting hits per property value needs no search: the count is the number each key's stored
-        # value starts with, optionally filtered against the metadata corpus.
-        corpus, empty_corpus = get_corpus(db, request)
-        if not empty_corpus and None not in groups.values():
-            keys = {value: index_keys(db, group) for value, group in groups.items()}
-            overflow_words = db.locals.overflow_words
-            with lmdb_env(index_path(db.path)) as env, env.begin(buffers=True) as txn:
-                for value, group in groups.items():
-                    query = " ".join(token for _, token in group)
-                    try:
-                        count = count_hits(txn, keys[value], overflow_words, db.path, corpus)
-                    except Exception as e:
-                        print(f"Exception occurred during processing {query}: {e}", file=sys.stderr)
-                        continue
-                    if count > 0:
-                        word_property_count.append({"label": value, "count": count, "q": query})
+        names = property_names(db.path)
+        if has_properties(split[0], names):
+            word_property_count = counts_from_hits(
+                db, request, split[0], request.word_property, possible_word_properties, names
+            )
+        else:
+            word_property_count = counts_from_index(
+                db, request, split[0], request.word_property, possible_word_properties
+            )
     else:
         # Get all lemmas
         if not os.path.exists(f"{config.db_path}/data/lemmas.lmdb"):

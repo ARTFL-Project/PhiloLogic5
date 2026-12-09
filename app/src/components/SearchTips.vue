@@ -91,6 +91,11 @@
                             {{ $t('searchTips.multipleAttributes') }}
                             <code class="code-block" aria-label="code example">charles:pos:PROPN:ner:PERS</code>.
                         </li>
+                        <li>
+                            {{ $t('searchTips.attributeAlone') }}
+                            <code class="code-block">pos:ADJ</code>,
+                            <code class="code-block">pos:ADJ king</code>.
+                        </li>
                     </ol>
                 </section>
 

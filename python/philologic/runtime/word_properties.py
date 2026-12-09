@@ -36,11 +36,11 @@ def _property_names(colloc_dir, mtime):
 
 def split_properties(key, names):
     """The word of an index key (with its lemma: prefix, for a lemma) and the (property, value) pairs it ends with,
-    read from its end as long as their name is one of names"""
+    read from its end as long as their name is one of names, the word left (lemma:pos:NOUN is the word "lemma": a
+    lemma's keys have one part more, lemma:aimer:pos:VERB)"""
     parts = key.split(":")
-    first = 2 if parts[0] == "lemma" and len(parts) > 1 else 1  # the word is never split
     pairs = []
-    while len(parts) - 2 >= first and parts[-2] in names:
+    while len(parts) >= 3 and parts[-2] in names:
         pairs.append((parts[-2], parts[-1]))
         del parts[-2:]
     pairs.reverse()
@@ -61,9 +61,46 @@ def _value_ids(path, mtime):
 def hits_with_properties(db_path, key, stored_hits):
     """The Hits of a key with several properties of the word (see hits.py), or None if key has fewer than two.
     stored_hits(key) is what the index has under a key: its hits, or None."""
+    return keys_with_properties(db_path, [key], stored_hits)[0]
+
+
+def keys_with_properties(db_path, keys, stored_hits):
+    """hits_with_properties of each of keys: the hits of those whose properties to check are the same are checked at
+    once (a regex of a word with several properties, .*:pos:NOUN:tag:NC, has many: a compiled call for each, in
+    parallel, would cost more than its hits)"""
+    names = property_names(db_path)
+    found = [None] * len(keys)
+    checks = {}
+    for i, key in enumerate(keys):
+        plan = _plan(db_path, key, names, stored_hits)
+        if isinstance(plan, tuple):
+            hits, check = plan
+            checks.setdefault(check, []).append((i, hits))
+        else:
+            found[i] = plan
+    if not checks:
+        return found
+    colloc_dir = os.path.join(db_path, "collocations")
+    sent_offsets = np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r")
+    for check, members in checks.items():
+        columns = tuple(np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r") for name, _ in check)
+        targets = np.array([value_id for _, value_id in check], dtype=np.uint32)
+        member_keys = [keys_of(hits) for _, hits in members]
+        all_keys = member_keys[0] if len(member_keys) == 1 else np.concatenate(member_keys)
+        keep = _nb_have_values(all_keys, sent_offsets, columns, targets)
+        at = 0
+        for (i, hits), its_keys in zip(members, member_keys):
+            found[i] = subset(hits, keep[at : at + len(its_keys)])
+            at += len(its_keys)
+    return found
+
+
+def _plan(db_path, key, names, stored_hits):
+    """What hits_with_properties finds of a key: None, its Hits, or the Hits of its key with the one property that
+    has the fewest, and the (name, value id) pairs of the others, which its words must have (see _nb_have_values)"""
     if key.count(":") < 4:  # word:name:value:name:value at least
         return None
-    word, pairs = split_properties(key, property_names(db_path))
+    word, pairs = split_properties(key, names)
     if len(pairs) < 2:
         return None
     values = {}
@@ -79,22 +116,14 @@ def hits_with_properties(db_path, key, stored_hits):
     _, kept, hits = min(keys, key=lambda k: k[0])
     if len(keys) == 1:
         return hits
-    colloc_dir = os.path.join(db_path, "collocations")
-    columns, targets = [], []
+    check = []
     for name, value in values.items():
         if name != kept:
             value_id = value_ids(db_path, name).get(value)
             if value_id is None:
                 return no_hits()
-            columns.append(np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r"))
-            targets.append(value_id)
-    keep = _nb_have_values(
-        keys_of(hits),
-        np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r"),
-        tuple(columns),
-        np.array(targets, dtype=np.uint32),
-    )
-    return subset(hits, keep)
+            check.append((name, value_id))
+    return hits, tuple(check)
 
 
 def property_masks(db_path, properties):
@@ -149,6 +178,50 @@ def _nb_sentence_index(sent_keys, key):
         else:
             hi = mid
     return lo
+
+
+def value_counts(db_path, rows, name):
+    """How many hits of hitlist rows (of one word each) are of a word with each value of property name, by its id
+    (see value_ids): the word of their position (column 7, from 1) in their sentence (columns 0-5, a row of the
+    sentence table)"""
+    colloc_dir = os.path.join(db_path, "collocations")
+    sent_keys = np.load(os.path.join(colloc_dir, "sent_keys_native.npy"), mmap_mode="r")
+    sent_offsets = np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r")
+    column = np.load(os.path.join(colloc_dir, f"attr_{name}_ids.npy"), mmap_mode="r")
+    counts = np.zeros(len(value_ids(db_path, name)), dtype=np.int64)
+    if len(rows) and len(sent_keys):
+        _nb_value_counts(rows, sent_keys, sent_offsets, column, counts)
+    return counts
+
+
+@numba.njit(cache=True, nogil=True)
+def _nb_value_counts(rows, sent_keys, sent_offsets, column, counts):
+    """Count in counts each hit of rows (see value_counts) by the value its word has in column. Each hit's sentence is
+    looked for from the one before's on (galloping): hits are in text order, unless sorted otherwise."""
+    n = np.int64(sent_keys.shape[0])
+    at = np.int64(0)
+    for i in range(rows.shape[0]):
+        if _nb_compare_keys(sent_keys[at], rows[i]) > 0:  # (before the hit before's sentence: from the first)
+            at = 0
+        # The last sentence at most the hit's, in [low, high): sent_keys[low] <= its sentence, unless low is 0
+        low, step = at, np.int64(1)
+        high = low + 1
+        while high < n and _nb_compare_keys(sent_keys[high], rows[i]) <= 0:
+            low = high
+            step *= 2
+            high = low + step
+        high = min(high, n)
+        while high - low > 1:
+            middle = (low + high) // 2
+            if _nb_compare_keys(sent_keys[middle], rows[i]) <= 0:
+                low = middle
+            else:
+                high = middle
+        at = low
+        if _nb_compare_keys(sent_keys[at], rows[i]) == 0:
+            value = np.int64(column[np.int64(sent_offsets[at]) + np.int64(rows[i, 7]) - 1])
+            if value < len(counts):
+                counts[value] += 1
 
 
 @numba.njit(parallel=True, cache=True)

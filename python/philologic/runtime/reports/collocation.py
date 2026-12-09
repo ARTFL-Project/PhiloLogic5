@@ -14,13 +14,22 @@ from typing import Any
 import numba
 import numpy as np
 
+from philologic.runtime.attribute_terms import TermMatcher, no_term_hit
 from philologic.runtime.DB import DB
 from philologic.runtime.exceptions import BadRequest, NotFound
 from philologic.runtime.hitlist_dir import get_hitlist_dir
 from philologic.runtime.MetadataQuery import bulk_load_metadata
-from philologic.runtime.Query import MAX_DISTANCE, get_word_groups, phrase_lengths, rewrite_terms_file, split_terms
+from philologic.runtime.Query import (
+    MAX_DISTANCE,
+    get_word_groups,
+    phrase_lengths,
+    query_terms,
+    rewrite_terms_file,
+    split_terms,
+)
 from philologic.runtime.QuerySyntax import group_terms, parse_query
 from philologic.runtime.sql_validation import validate_request_column
+from philologic.runtime.word_properties import property_names
 
 # The frequency filter drops the words in more than this percent of the corpus's sentences (filter_df_pct), clamped
 DEFAULT_DF_PCT = 1.0
@@ -178,6 +187,46 @@ def _nb_fused_count_attr_distance(sent_indices, hit_q_pos, hit_q_end, sent_offse
     return local_counts
 
 @numba.njit(parallel=True, cache=True)
+def _nb_fused_count_terms(sent_indices, hit_q_pos, hit_q_end, sent_offsets, count_ids, is_filtered, attr_ids,
+                          target_attr_id, use_attr, vocab_size, max_dist, query_terms):
+    """The fused counts (with the attribute filter when use_attr, within max_dist when it is >= 0) of a query with
+    terms of word properties alone, whose hits are not counted: query_terms is the address of their table (see
+    attribute_terms.no_term_hit)."""
+    n = len(sent_indices)
+    nt = numba.config.NUMBA_NUM_THREADS
+    local_counts = np.zeros((nt, vocab_size), dtype=np.int64)
+    for i in numba.prange(n):
+        tid = numba.get_thread_id()
+        start = sent_offsets[sent_indices[i]]
+        end = sent_offsets[sent_indices[i] + 1]
+        q_pos = hit_q_pos[i]
+        q_end = hit_q_end[i]
+        pos = np.uint32(1)
+        for j in range(start, end):
+            if pos != q_pos and (max_dist < 0 or _nb_span_with(pos, q_pos, q_end) <= max_dist):
+                if not use_attr or attr_ids[j] == target_attr_id:
+                    token = count_ids[j]
+                    if not is_filtered[token] and no_term_hit(j, query_terms):
+                        local_counts[tid, token] += 1
+            pos += 1
+    return local_counts
+
+
+@numba.njit(parallel=True, cache=True)
+def _nb_unmark_term_hits(sent_indices, sent_offsets, hit_word_offsets, out_valid, query_terms):
+    """Leave out of the words _nb_gather_grouped kept the hits of the query's terms of word properties alone (the
+    address of their table, see attribute_terms.no_term_hit)"""
+    for i in numba.prange(len(sent_indices)):
+        s = numba.int64(sent_offsets[sent_indices[i]])
+        e = numba.int64(sent_offsets[sent_indices[i] + 1])
+        base = hit_word_offsets[i]
+        for j in range(s, e):
+            w = base + (j - s)
+            if out_valid[w] and not no_term_hit(j, query_terms):
+                out_valid[w] = False
+
+
+@numba.njit(parallel=True, cache=True)
 def _nb_gather_grouped(
     sent_indices, hit_q_pos, hit_q_end, hit_gids, sent_offsets,
     count_ids, is_filtered, attr_ids, target_attr_id,
@@ -329,13 +378,15 @@ def _vectorized_collocation(
     attribute_value,
     collocate_distance,
     map_field_info=None,
+    terms=(),
 ):
     """Fully vectorized collocation counting using columnar numpy arrays.
 
     Returns either a Counter (when map_field_info is None) or
     a dict {metadata_value: Counter} (when map_field_info is set).
     Collocates are counted around each hit, so that each count is the number of hits a search for the query and the
-    collocate finds (in the sentence or within collocate_distance words).
+    collocate finds (in the sentence or within collocate_distance words). The hits of terms, the query's terms of word
+    properties alone (see Query.query_terms), are not counted.
     """
     colloc_dir = os.path.join(db_path, "collocations")
 
@@ -381,6 +432,8 @@ def _vectorized_collocation(
         dtype=np.uint64,
     )
     is_filtered = _nb_build_filter(count_hashes, filter_hashes)
+    matcher = TermMatcher(db_path, terms, property_names(db_path)) if terms else None  # (kept while counting)
+    terms_table = None if matcher is None else matcher.address
 
     #  Load attribute arrays if needed
     if attribute is not None:
@@ -399,6 +452,15 @@ def _vectorized_collocation(
 
     #  Helpers: fused count + decode (shared by all modes)
     def _fused_count(group_si, group_qp, group_qe):
+        if terms_table is not None:
+            use_attr = attribute is not None
+            return _nb_fused_count_terms(
+                group_si, group_qp, group_qe, sent_offsets_arr,
+                count_ids, is_filtered,
+                attr_ids_mmap if use_attr else np.empty(1, dtype=np.uint32),
+                target_attr_id if use_attr else np.uint32(0), np.bool_(use_attr),
+                count_vocab_size, np.int32(collocate_distance if collocate_distance is not None else -1), terms_table,
+            )
         if attribute is not None:
             if collocate_distance is not None:
                 return _nb_fused_count_attr_distance(
@@ -494,6 +556,8 @@ def _vectorized_collocation(
             np.bool_(False), _max_dist, hit_word_offsets,
             out_tokens, out_gids, out_valid,
         )
+    if terms_table is not None:
+        _nb_unmark_term_hits(v_si, sent_offsets_arr, hit_word_offsets, out_valid, terms_table)
 
     # Sort by group, then per-group bincount via numba dirty-list kernel
     vt = out_tokens[out_valid]
@@ -655,6 +719,7 @@ def collocation_results(request, config):
             # Within distance words of a phrase is of its first or last word, as for the search
             distance + phrase_words(request.q, db.locals.query_patterns) if distance is not None else None,
             map_field_info=map_field_info,
+            terms=query_terms(db, request.q),
         )
 
     collocation_object["results_length"] = total_hits

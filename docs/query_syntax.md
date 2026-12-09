@@ -30,6 +30,7 @@ If you text collection contains lemma and/or word attribute information (usually
 2. For word attribute searching, use the `word:attribute:attribute` syntax such as in `love:pos:NOUN`. Regexes are permitted on the token portion of the search, e.g. `lov.*:pos:NOUN`.
 3. You can combine lemma searching with word attribute filtering. Just preprend your token with `lemma:` such as in `lemma:love:pos:NOUN`. Regexes are permitted on the token portion of the search, e.g. `lemma:lov.*:pos:NOUN`.
 4. You can give a token several word attributes, such as in `charles:pos:PROPN:ner:PERS`: the occurrences of charles that have them all. Regexes are permitted on the token portion here too, e.g. `char.*:pos:PROPN:ner:PERS`.
+5. An attribute alone, without a word, finds every word that has it: `pos:ADJ` the adjectives, `pos:ADJ:tag:JJS` the words that have both. The value may be a regex, e.g. `pos:A.*`. It goes wherever a word does: in phrases and co-occurrences (`pos:ADJ king`), with `OR`, and with `NOT` (`pos:ADJ NOT good`).
 
 ### Metadata Searches
 

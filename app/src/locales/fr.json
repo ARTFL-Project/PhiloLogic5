@@ -340,6 +340,7 @@
         "wordAttributeExample": "syntaxe. Par exemple :",
         "combineLemma": "Vous pouvez combiner les recherches de lemme et d'attribut :",
         "multipleAttributes": "Vous pouvez utiliser plusieurs attributs :",
+        "attributeAlone": "Un attribut seul trouve tous les mots qui l'ont, dans les expressions et les cooccurrences aussi :",
         "metadataSearches": "Recherches de métadonnées",
         "metadataDescription": "Les recherches de métadonnées suivent leurs propres conventions :",
         "metadataPlainTokens": "Les mots simples doivent tous figurer dans la valeur, dans n'importe quel ordre, sans tenir compte de la casse ni des accents ; les expressions régulières portent sur des mots entiers",

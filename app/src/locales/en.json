@@ -340,6 +340,7 @@
         "wordAttributeExample": "syntax. For example:",
         "combineLemma": "You can combine lemma and attribute searches:",
         "multipleAttributes": "You can use multiple attributes:",
+        "attributeAlone": "An attribute alone finds every word that has it, in phrases and co-occurrences too:",
         "metadataSearches": "Metadata Searches",
         "metadataDescription": "Metadata searches have their own conventions:",
         "metadataPlainTokens": "Plain words must all be in the value, in any order, regardless of case and accents; regular expressions match whole words",
