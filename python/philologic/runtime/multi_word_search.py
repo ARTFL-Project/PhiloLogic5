@@ -262,7 +262,8 @@ def _group_items(db_path, txn, word_groups, overflow_words, corpus, exclusions):
         return None
     group_items = []
     for words, group, excluded in zip(word_groups, terms, exclusions):
-        words_hits = iter(_words_hits(db_path, txn, [w for w, pairs in zip(words, group) if not pairs], overflow_words))
+        plain = [w for w, pairs in zip(words, group) if not pairs]
+        words_hits = iter(_words_hits(db_path, txn, plain, overflow_words, excluded))
         items = []
         for pairs in group:
             if pairs:
@@ -2263,7 +2264,10 @@ def search_phrase(db_path, hitlist_filename, overflow_words, corpus=None, doc_or
                 return
             forms = AttributeForms(db_path, group_items, tables(db_path), corpus=corpus)
         else:
-            group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
+            excluded = attributes or [()] * len(word_groups)
+            group_arrays = [
+                _load_word_arrays(db_path, txn, words, overflow_words, e) for words, e in zip(word_groups, excluded)
+            ]
             if not all(group_arrays):
                 return
             if corpus is not None:  # (those of the forms of a group at the same byte offset in their merge order)
@@ -2303,7 +2307,10 @@ def search_cooccurrences(db_path, hitlist_filename, overflow_words, cooc_order, 
     with lmdb_env(index_path(db_path)) as env, env.begin(buffers=True) as txn:
         group_items = _group_items(db_path, txn, word_groups, overflow_words, None, attributes) if attributes else None
         if group_items is None:
-            group_arrays = [_load_word_arrays(db_path, txn, g, overflow_words) for g in word_groups]
+            excluded = attributes or [()] * len(word_groups)
+            group_arrays = [
+                _load_word_arrays(db_path, txn, words, overflow_words, e) for words, e in zip(word_groups, excluded)
+            ]
         with hitlist_writer(hitlist_filename, limit, 4 * out_cols) as output_file:
             if group_items is not None:
                 if not all(group_items):

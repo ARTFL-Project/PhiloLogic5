@@ -29,7 +29,7 @@ from philologic.runtime.Query import (
 )
 from philologic.runtime.QuerySyntax import group_terms, parse_query
 from philologic.runtime.sql_validation import validate_request_column
-from philologic.runtime.word_properties import property_names
+from philologic.runtime.word_properties import term_names
 
 # The frequency filter drops the words in more than this percent of the corpus's sentences (filter_df_pct), clamped
 DEFAULT_DF_PCT = 1.0
@@ -432,7 +432,7 @@ def _vectorized_collocation(
         dtype=np.uint64,
     )
     is_filtered = _nb_build_filter(count_hashes, filter_hashes)
-    matcher = TermMatcher(db_path, terms, property_names(db_path)) if terms else None  # (kept while counting)
+    matcher = TermMatcher(db_path, terms, term_names(db_path)) if terms else None  # (kept while counting)
     terms_table = None if matcher is None else matcher.address
 
     #  Load attribute arrays if needed

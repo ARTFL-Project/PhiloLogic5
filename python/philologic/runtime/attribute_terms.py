@@ -24,6 +24,7 @@ from philologic.runtime.hits import (
     INDEX,
     M32,
     PAGE,
+    POS_MASK,
     PARA,
     ROW_COLUMNS,
     ROW_SHIFT,
@@ -36,9 +37,11 @@ from philologic.runtime.hits import (
     load_u8,
     load_u32,
     load_u64,
+    subset,
     tables,
 )
-from philologic.runtime.word_properties import property_names, split_properties, value_ids
+from philologic.runtime.word_properties import LEMMA as LEMMA_NAME
+from philologic.runtime.word_properties import split_properties, term_names, value_ids
 
 TOKEN_BYTES = os.path.join("collocations", "token_bytes.npy")  # each word's byte offset (uint32)
 PAGE_STARTS = os.path.join("collocations", "page_starts.npy")  # the first word of each run of words of a page (int64)
@@ -53,12 +56,13 @@ VOCABULARY_HASHES = {FORM: "vocab_hashes.npy", LEMMA: "attr_lemma_vocab_hashes.n
 
 def attribute_term(key, names):
     """The (name, value) pairs of a term of word properties alone (names: those of the database, see
-    word_properties.property_names), None if key isn't one: a word's keys have one part more (aimer:pos:VERB)"""
+    word_properties.property_names, or term_names), None if key isn't one: a word's keys have one part more
+    (aimer:pos:VERB), and one that starts with lemma: is a lemma's (lemma:aimer:pos:VERB)"""
     if key.count(":") % 2 == 0 or not names:
         return None
     parts = key.split(":")
     pairs = list(zip(parts[0::2], parts[1::2]))
-    if all(name in names and value for name, value in pairs):
+    if all(name in names and value for name, value in pairs) and pairs[0][0] != LEMMA_NAME:
         return pairs
     return None
 
@@ -125,7 +129,8 @@ def _mask(db_path, column, values):
 
 def _exclusions(db_path, names, excluded):
     """The words of excluded forms (see Term): conditions on columns ((column, mask of its values) pairs, all met by
-    each of them), for its words, its lemmas, each of its forms with properties (aimer:pos:VERB) and terms"""
+    each of them), for its words, its lemmas, each of its forms with properties (aimer:pos:VERB, aimer:lemma:aimer
+    with names that have the lemma: see word_properties.term_names) and terms"""
     forms, lemmas, conditions = set(), set(), []
     for key in excluded:
         pairs = attribute_term(key, names)
@@ -137,7 +142,7 @@ def _exclusions(db_path, names, excluded):
                 continue
             if not os.path.exists(os.path.join(db_path, "collocations", COLUMN_FILES[column])):
                 continue
-            pairs = [(column, word)] + pairs
+            pairs = [(column, word)] + [(LEMMA, f"lemma:{v}") if n == LEMMA_NAME else (n, v) for n, v in pairs]
         by_name = {}
         for name, value in pairs:
             by_name.setdefault(name, []).append(value)
@@ -146,6 +151,16 @@ def _exclusions(db_path, names, excluded):
         if words and os.path.exists(os.path.join(db_path, "collocations", COLUMN_FILES[column])):
             conditions.append([(column, _vocabulary_mask(db_path, column, words))])
     return conditions
+
+
+def without_excluded(db_path, hits_list, excluded):
+    """Hits of the index (hits_list) without the hits of the words excluded forms exclude (see Term), as terms of word
+    properties alone leave them out: a lemma's (lemma:say NOT said)"""
+    matcher = TermMatcher(db_path, [Term([], frozenset(excluded))], term_names(db_path))
+    if not len(matcher.excluded_terms):
+        return hits_list
+    offsets = _mapped_npy(os.path.join(db_path, SENT_OFFSETS), os.path.join(db_path, INDEX))
+    return [subset(hits, _not_excluded(keys_of(hits), offsets, matcher.address)) for hits in hits_list]
 
 
 TABLE_HEAD = 4  # (see term_table)
@@ -235,7 +250,7 @@ class TermScan:
             _mapped_npy(os.path.join(db_path, name), index)
             for name in (SENT_OFFSETS, TOKEN_BYTES, PAGE_STARTS, PAGE_IDS)
         )
-        self.matcher = TermMatcher(db_path, terms, property_names(db_path))
+        self.matcher = TermMatcher(db_path, terms, term_names(db_path))
         self.n_terms = len(terms)
         self.first_budget, self.largest = min(budget, largest), largest
         self.start(self.all_rows())
@@ -456,6 +471,16 @@ def _hit_of(word, term, terms):
             if excluded:
                 return False
     return True
+
+
+@numba.jit(nopython=True, cache=True, nogil=True)
+def _not_excluded(keys, offsets, terms):
+    """Which hits (their keys) are of a word that is a hit of the first term of the table at address terms (see
+    term_table): of without_excluded's term, of no property, a word its exclusions don't leave out"""
+    keep = np.empty(len(keys), np.bool_)
+    for i in range(len(keys)):
+        keep[i] = _hit_of(np.int64(offsets[keys[i] >> ROW_SHIFT] + (keys[i] & POS_MASK)) - 1, 0, terms)
+    return keep
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
