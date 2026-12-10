@@ -12,7 +12,8 @@
         <section class="row text-center mt-4" id="toc-wrapper" v-if="navBar === true || loading === false"
             :aria-label="$t('textNav.navigationControls')" :style="navBarVisible ? { top: '31px' } : null">
             <div id="toc-top-bar" :class="{ visible: navBarVisible, shadow: navBarVisible }"
-                :style="navBarVisible ? { top: 0 } : null">
+                :style="navBarVisible ? { top: 0 } : null" @focusout="closeTocOnFocusLeaving"
+                @keydown.esc="closeTocOnEscape">
                 <div id="nav-buttons" :class="{ visible: navBarVisible }">
                     <button type="button" class="btn btn-secondary btn-sm" id="back-to-top" @click="backToTop()"
                         :aria-label="$t('textNav.backToTop')" v-show="navBarVisible">
@@ -574,6 +575,23 @@ function toggleTableOfContents() {
             tocSettled = true;
         }, 100);
     });
+}
+
+// The table of contents covers the text: it closes when focus goes to something else on the page (Tab past it),
+// but not when it goes nowhere or to what holds it (a click on blank space focuses the enclosing #main-content;
+// another window), and with Escape
+function closeTocOnFocusLeaving(event) {
+    if (tocOpen.value && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
+        && !event.relatedTarget.contains(event.currentTarget)) {
+        tocOpen.value = false;
+    }
+}
+
+function closeTocOnEscape(event) {
+    if (!tocOpen.value) return;
+    const focusInToc = tocPanel.value?.contains(event.target) ?? false;
+    tocOpen.value = false;
+    if (focusInToc) tocButton.value?.focus();
 }
 
 //  Navigation handlers

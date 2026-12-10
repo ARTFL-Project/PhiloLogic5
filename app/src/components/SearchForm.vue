@@ -1,8 +1,8 @@
 <template>
-    <div>
+    <div @focusout="closeFormOnFocusLeaving">
         <h1 class="visually-hidden">{{ $t("searchForm.searchInterface") }}</h1>
         <div class="card shadow" style="border: transparent">
-            <form @submit.prevent="onSubmit()" @reset="onReset" role="search">
+            <form @submit.prevent="onSubmit()" @reset="onReset" @keydown.esc="closeFormOnEscape" role="search">
                 <!-- for the fields with autocomplete: their description, and the number of suggestions shown -->
                 <span :id="instructionsId" class="visually-hidden">{{ $t("searchForm.autocompleteInstructions") }}</span>
                 <span class="visually-hidden" role="status">{{ openList
@@ -444,6 +444,24 @@ function toggleApproximate() {
 
 function toggleForm() {
     formOpen.value = !formOpen.value;
+}
+
+// The options cover the page below them: they close when focus goes to something else on the page (Tab past
+// them), but not when it goes nowhere or to what holds them (a click on blank space, another window). The tips
+// dialog is part of the form.
+function closeFormOnFocusLeaving(event) {
+    if (formOpen.value && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
+        && !event.relatedTarget.contains(event.currentTarget)) {
+        formOpen.value = false;
+    }
+}
+
+// Escape closes an open suggestion list first (which takes the key, see useAutocomplete), then the options
+function closeFormOnEscape(event) {
+    if (!formOpen.value || event.defaultPrevented) return;
+    const focusInOptions = event.target.closest("#search-elements") !== null;
+    formOpen.value = false;
+    if (focusInOptions) document.getElementById("show-search-form")?.focus();
 }
 
 // ── Submit / reset / report change ───────────────────────────────────────────

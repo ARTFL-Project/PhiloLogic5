@@ -297,3 +297,106 @@ describe("SearchForm autocomplete", () => {
         wrapper.unmount();
     });
 });
+
+describe("SearchForm options panel and keyboard focus", () => {
+    let outside;
+    async function openPanel() {
+        const wrapper = mountSearchForm({ mountOptions: { attachTo: document.body } });
+        await wrapper.find("#show-search-form").trigger("click");
+        await nextTick();
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        return wrapper;
+    }
+    function focusOut(el, relatedTarget) {
+        el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+        return nextTick();
+    }
+    beforeEach(() => {
+        outside = document.createElement("button");
+        document.body.appendChild(outside);
+    });
+    afterEach(() => outside.remove());
+
+    it("closes the options when focus moves to an element outside the component", async () => {
+        const wrapper = await openPanel();
+        await focusOut(wrapper.find("#approximate-input").element, outside);
+        expect(wrapper.find("#search-elements").exists()).toBe(false);
+        wrapper.unmount();
+    });
+
+    it("keeps the options open when focus goes nowhere (click on blank space, window blur)", async () => {
+        const wrapper = await openPanel();
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await focusOut(wrapper.find("#approximate-input").element, null);
+        expect([...errors.mock.calls, ...warns.mock.calls].filter(c => /Unhandled|TypeError/.test(String(c[0]) + String(c[1])))).toEqual([]);
+        errors.mockRestore();
+        warns.mockRestore();
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("keeps the options open when focus moves to another control, or to the tips dialog, inside the component", async () => {
+        const wrapper = await openPanel();
+        await focusOut(wrapper.find("#approximate-input").element, wrapper.find("#query-term-input").element);
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        const tips = wrapper.find("#search-tips");
+        expect(wrapper.find("form").element.contains(tips.element)).toBe(false);
+        await focusOut(wrapper.find("#approximate-input").element, tips.element);
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("keeps the options open when focus moves to an element enclosing the component (a click on its padding)", async () => {
+        const nav = document.createElement("nav");
+        nav.tabIndex = -1;
+        document.body.appendChild(nav);
+        const wrapper = mountSearchForm({ mountOptions: { attachTo: nav } });
+        await wrapper.find("#show-search-form").trigger("click");
+        await nextTick();
+        await focusOut(wrapper.find("#approximate-input").element, nav);
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        wrapper.unmount();
+        nav.remove();
+    });
+
+    it("closes the options on Escape from inside them, and gives the toggle button the focus", async () => {
+        const wrapper = await openPanel();
+        const field = wrapper.find("#approximate-input");
+        field.element.focus();
+        await field.trigger("keydown", { key: "Escape" });
+        expect(wrapper.find("#search-elements").exists()).toBe(false);
+        expect(document.activeElement.id).toBe("show-search-form");
+        wrapper.unmount();
+    });
+
+    it("closes the options on Escape from the query input, without moving the focus", async () => {
+        const wrapper = await openPanel();
+        const input = wrapper.find("#query-term-input");
+        input.element.focus();
+        await input.trigger("keydown", { key: "Escape" });
+        expect(wrapper.find("#search-elements").exists()).toBe(false);
+        expect(document.activeElement.id).toBe("query-term-input");
+        wrapper.unmount();
+    });
+
+    it("leaves the options open on the Escape that closes a suggestion list, and closes them on the next", async () => {
+        vi.useFakeTimers();
+        const http = createMockHttp({ "autocomplete_term.py": ["giova", "giovacchimo"] });
+        const wrapper = mountSearchForm({ http, mountOptions: { attachTo: document.body } });
+        await wrapper.find("#show-search-form").trigger("click");
+        const input = wrapper.find("#query-term-input");
+        input.element.focus();
+        await input.setValue("giov");
+        vi.advanceTimersByTime(200);
+        await flushPromises();
+        vi.useRealTimers();
+        expect(input.attributes("aria-expanded")).toBe("true");
+        await input.trigger("keydown", { key: "Escape" });
+        expect(input.attributes("aria-expanded")).toBe("false");
+        expect(wrapper.find("#search-elements").exists()).toBe(true);
+        await input.trigger("keydown", { key: "Escape" });
+        expect(wrapper.find("#search-elements").exists()).toBe(false);
+        wrapper.unmount();
+    });
+});
