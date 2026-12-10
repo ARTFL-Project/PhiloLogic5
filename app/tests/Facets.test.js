@@ -97,6 +97,32 @@ describe("Facets", () => {
         }
     });
 
+    // --- Lemmas: links to the query of their own hits when the server gives one, else plain text ---
+    it("links the lemmas the server gives a query of their own hits, and only those", async () => {
+        const http = createMockHttp({
+            "get_word_property_count.py": {
+                results: [
+                    { label: "say", count: 5, q: "lemma:say:pos:VERB" },
+                    { label: "man", count: 3 },
+                ],
+            },
+        });
+        const wrapper = mountFacets({
+            http,
+            philoConfig: { facets: [], words_facets: ["lemma"], word_property_aliases: {} },
+        });
+        await wrapper.find("#select-word-properties .facet-selection").trigger("click");
+        await flushPromises();
+        await nextTick();
+        const links = wrapper.findAll("#facet-results button.facet-result-item");
+        expect(links.length).toBe(1);
+        expect(links[0].text()).toContain("say");
+        expect(wrapper.find("#facet-results .non-clickable").text()).toContain("man");
+        await links[0].trigger("click");
+        await flushPromises();
+        expect(wrapper.vm.$router.currentRoute.value.query.q).toBe("lemma:say:pos:VERB");
+    });
+
     // --- No collocation facet: collocation counts co-occurrences in the sentence or within n words, unordered,
     // not with the other search methods a concordance can have
     it("has no collocation facet", () => {

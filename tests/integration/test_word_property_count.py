@@ -2,6 +2,7 @@
 already: counted from their hits, each value's count is the number of hits of its own query."""
 
 import os
+import re
 import sys
 import urllib.parse
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 sys.path.insert(0, str(REPO_ROOT / "www"))
 
 from philologic.runtime import WebConfig, WSGIHandler  # noqa: E402
-from scripts.get_word_property_count import get_word_property_count  # noqa: E402
+from scripts.get_word_property_count import get_word_property_count, with_lemma  # noqa: E402
 
 pytestmark = pytest.mark.integration
 
@@ -32,6 +33,12 @@ def total(db, q, **metadata):
     hits = db.query(q, "proxy", "", **metadata)
     hits.finish()
     return len(hits)
+
+
+def in_front(lemma, q):
+    """Whether the first term of q has lemma in front, as a regex matching it alone if it has to (lemma:i[.]e:pos:ADV
+    for i.e)"""
+    return re.fullmatch(re.match(r"lemma:([^:\s]+)", q)[1], lemma) is not None
 
 
 def counts(db, q, word_property, **metadata):
@@ -79,3 +86,57 @@ def test_counts_in_a_metadata_corpus(eltec_db):
     for result in results:
         assert total(eltec_db, result["q"], **author) == result["count"], result
         assert result["count"] < whole[result["label"]]
+
+
+@pytest.mark.parametrize("q", ["pos:VERB", "pos:A.*", "pos:ADJ | pos:ADV"])
+def test_each_lemma_of_terms_of_properties_alone_has_the_query_of_its_hits(eltec_db, q):
+    """lemma:say:pos:VERB for the lemma say of pos:VERB: its count is that of the query, which the clients link to"""
+    results = counts(eltec_db, q, "lemma")
+    assert results and all("q" in r for r in results)
+    for result in results[:10] + results[-10:]:
+        assert in_front(result["label"], result["q"]) and result["q"].endswith(f":{q.split()[-1]}"), result
+        assert total(eltec_db, result["q"]) == result["count"], result
+
+
+def test_lemma_queries_in_a_metadata_corpus(eltec_db):
+    author = {"author": f'"{AUTHOR}"'}
+    results = [r for r in counts(eltec_db, "pos:VERB", "lemma", **author) if "q" in r]
+    assert results
+    for result in results[:10]:
+        assert total(eltec_db, result["q"], **author) == result["count"], result
+
+
+@pytest.mark.parametrize("q", ["lemma:man", "lemma:m.n", "lemma:m.n:pos:N.*", "lemma:man | pos:ADV"])
+def test_each_lemma_of_a_search_of_lemmas_has_the_query_of_its_hits(eltec_db, q):
+    """lemma:men for the lemma men of lemma:m.n, lemma:man | lemma:man:pos:ADV for the lemma man of lemma:man | pos:ADV
+    (and lemma:so:pos:ADV for so)"""
+    results = counts(eltec_db, q, "lemma")
+    assert results and all("q" in r for r in results)
+    for result in results[:10] + results[-10:]:
+        assert in_front(result["label"], result["q"]), result
+        assert total(eltec_db, result["q"]) == result["count"], result
+
+
+def test_lemmas_the_query_syntax_would_read_otherwise(eltec_db):
+    """lemma:i[.]e:pos:ADV for the lemma i.e, which lemma:i.e:pos:ADV would read as a regex, and
+    lemma:further/far[\\x7c][*][*]further/far:pos:ADV for further/far|**further/far, split at its |"""
+    results = counts(eltec_db, "pos:ADV", "lemma")
+    escaped = [r for r in results if "[" in r.get("q", "")]
+    assert len(escaped) > 10 and all("q" in r for r in results)
+    assert {"lemma:i[.]e:pos:ADV", r"lemma:further/far[\x7c][*][*]further/far:pos:ADV"} <= {r["q"] for r in escaped}
+    for result in escaped:
+        assert total(eltec_db, result["q"]) == result["count"], result
+
+
+@pytest.mark.parametrize("q", ["man", "m.n", "man:pos:NOUN", "pos:VERB NOT said"])
+def test_lemmas_without_a_query_of_their_hits(eltec_db, q):
+    """No query has the hits of a word with a lemma (lemma:man has those of all its forms), nor those of a lemma but
+    the forms NOT excludes (lemma:say:pos:VERB NOT said has said): no link"""
+    results = counts(eltec_db, q, "lemma")
+    assert results and not any("q" in r for r in results)
+
+
+def test_no_query_for_a_lemma_with_a_space():
+    """The index has the words of νῦν under lemma:νῦν δή too, and of others: no query has the hits of such a lemma"""
+    assert with_lemma([(None, ":pos:ADV")], "lemma:νῦν δή") is None
+    assert with_lemma([(None, ":pos:ADV")], "lemma:νῦν") == "lemma:νῦν:pos:ADV"
