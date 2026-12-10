@@ -78,6 +78,47 @@ def with_value(group, word_property, value, names, ids):
     return " ".join([" | ".join(terms)] + excluded)
 
 
+def lemma_terms(db, group, names):
+    """The terms of a single-word group as with_lemma gives them a lemma: for each, the lemmas whose hits it has
+    (their index keys, as it expands, see index_keys; None for all lemmas, a term of word properties alone) and what
+    follows its lemma (:pos:VERB, for both pos:VERB and lemma:aim.*:pos:VERB). None for a group with other terms: no
+    query has the hits of a word with a lemma (lemma:aimer has those of all its forms), nor those of a lemma but the
+    forms NOT excludes (which a lemma's key isn't)"""
+    terms = []
+    for kind, token in group:
+        if kind == "ATTR" and attribute_term(token, names):
+            terms.append((None, f":{token}"))
+        elif kind in ("LEMMA", "LEMMA_ATTR"):  # (lemmas have no colon: see term_expansion._lemma_boundary_filter)
+            lemmas = {":".join(key.split(":", 2)[:2]) for key in index_keys(db, [(kind, token)])}
+            terms.append((lemmas, token[token.index(":", len("lemma:")) :] if kind == "LEMMA_ATTR" else ""))
+        elif kind != "OR":
+            return None
+    return terms
+
+
+def as_class(char):
+    """A regex class of char, which the query syntax reads as part of a term: [.] for ., [\\^] for ^, and for a quote
+    or a |, which end terms, its code: [\\x7c] for |"""
+    if char in "^[]\\":
+        return f"[\\{char}]"
+    return f"[\\x{ord(char):02x}]" if char in '"|' else f"[{char}]"
+
+
+def with_lemma(terms, lemma):
+    """The query of the hits of a single-word group whose word has lemma (its index key, lemma:aimer), from the terms
+    of the group lemma_terms gives (None if none has such a query): each term of word properties alone with the lemma
+    in front (pos:VERB giving lemma:aimer:pos:VERB), and each term of a lemma with the hits of this one with it
+    instead (lemma:aim.*:pos:VERB giving lemma:aimer:pos:VERB). A lemma with characters the query syntax would read
+    otherwise (as a regex's, or ending terms) has each as a regex class of it, which matches the lemmas as they are
+    (lemma:i[.]e for i.e, lemma:feeling[\\x7c]feel for feeling|feel). None for a lemma with a space, under whose key
+    the index has the words of others too (lemma:νῦν δή has those of νῦν), or with a colon, which no lemma has"""
+    word = lemma[len("lemma:") :]
+    if terms is None or re.search(r"[\s:]", word):
+        return None
+    term = "lemma:" + re.sub(r'[.^$*+?{}()[\]\\|"]', lambda match: as_class(match[0]), word)
+    return " | ".join(dict.fromkeys(term + rest for lemmas, rest in terms if lemmas is None or lemma in lemmas))
+
+
 def counts_from_hits(db, request, group, word_property, values, names):
     """The hits of the query (a single-word group, in the metadata corpus if any) whose word has each of values of
     word_property, counted from its hits, as the counts of get_word_property_count give them"""
@@ -245,7 +286,15 @@ def get_word_property_count(request, config):
                         lemma_count[lemma] += 1
                     else:
                         lemma_count[lemma] = 1
-        word_property_count = [{"label": k.replace("lemma:", ""), "count": v, "q": k} for k, v in lemma_count.items()]
+        # Each lemma's query of its hits, when there is one (see with_lemma): the clients link to it, else not
+        terms = lemma_terms(db, split[0], property_names(db.path))
+        word_property_count = []
+        for k, v in lemma_count.items():
+            result = {"label": k.replace("lemma:", ""), "count": v}
+            query = with_lemma(terms, k)
+            if query:
+                result["q"] = query
+            word_property_count.append(result)
 
     word_property_count.sort(key=lambda x: x["count"], reverse=True)
     results["results"] = word_property_count

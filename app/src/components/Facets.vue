@@ -131,9 +131,10 @@
                     </button>
                 </li>
 
-                <!-- Property link -->
-                <li v-if="selectedFacet.type == 'property' && selectedFacet.facet != 'lemma'" v-for="result in facetResults"
+                <!-- Property link: a lemma's too when it has a query of its own hits (see get_word_property_count) -->
+                <template v-if="selectedFacet.type == 'property'" v-for="result in facetResults"
                     :key="`property-${result.label}`">
+                <li v-if="selectedFacet.facet != 'lemma' || result.q">
                     <button type="button" class="list-group-item list-group-item-action facet-result-item"
                         @click="propertyToConcordance(result.q)"
                         :aria-describedby="`property-result-desc-${result.label.replace(/[^a-zA-Z0-9]/g, '-')}`">
@@ -153,9 +154,8 @@
                     </button>
                 </li>
 
-                <!-- Lemma (non-clickable) -->
-                <li v-if="selectedFacet.type == 'property' && selectedFacet.facet == 'lemma'" v-for="result in facetResults"
-                    :key="`lemma-${result.label}`">
+                <!-- Lemma without a query of its own hits (non-clickable) -->
+                <li v-else>
                     <div class="list-group-item facet-result-item non-clickable"
                         :aria-describedby="`lemma-result-desc-${result.label.replace(/[^a-zA-Z0-9]/g, '-')}`">
                         <div class="d-flex justify-content-between align-items-start">
@@ -172,6 +172,7 @@
                         </span>
                     </div>
                 </li>
+                </template>
 
             </ul>
         </div>
