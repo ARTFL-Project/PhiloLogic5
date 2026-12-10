@@ -1,8 +1,8 @@
 <template>
-    <div>
+    <div @focusout="closeFormOnFocusLeaving">
         <h1 class="visually-hidden">{{ $t("searchForm.searchInterface") }}</h1>
         <div class="card shadow" style="border: transparent">
-            <form @submit.prevent="onSubmit()" @reset="onReset" role="search">
+            <form @submit.prevent="onSubmit()" @reset="onReset" @keydown.esc="closeFormOnEscape" role="search">
                 <div id="form-body">
                     <div id="initial-form">
                         <!-- Mobile: Dropdown selector for report types -->
@@ -561,6 +561,24 @@ function toggleApproximate() {         // eslint-disable-line no-unused-vars
 
 function toggleForm() {
     formOpen.value = !formOpen.value;
+}
+
+// The options cover the page below them: they close when focus goes to something else on the page (Tab past
+// them), but not when it goes nowhere or to what holds them (a click on blank space, another window). The tips
+// dialog is part of the form.
+function closeFormOnFocusLeaving(event) {     // eslint-disable-line no-unused-vars
+    if (formOpen.value && event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)
+        && !event.relatedTarget.contains(event.currentTarget)) {
+        formOpen.value = false;
+    }
+}
+
+// Escape closes an open suggestion list first, then the options
+function closeFormOnEscape(event) {           // eslint-disable-line no-unused-vars
+    if (!formOpen.value || Object.values(autoCompleteResults).some((results) => results.length > 0)) return;
+    const focusInOptions = event.target.closest("#search-elements") !== null;
+    formOpen.value = false;
+    if (focusInOptions) document.getElementById("show-search-form")?.focus();
 }
 
 function selectApproximate(approximateValue) {     // eslint-disable-line no-unused-vars

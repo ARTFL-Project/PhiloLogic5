@@ -241,6 +241,88 @@ describe("TextNavigation", () => {
     });
 });
 
+describe("TextNavigation table of contents panel and keyboard focus", () => {
+    let outside;
+    async function openToc() {
+        const { wrapper } = await mountTextNavigation({ attachTo: document.body });
+        // mountTextNavigation leaves decoy divs with the component's ids in body; the handlers look #show-toc up by id
+        for (const decoy of document.querySelectorAll("body > #show-toc, body > #toc-top-bar")) decoy.remove();
+        await wrapper.find("#show-toc").trigger("click");
+        await nextTick();
+        expect(wrapper.find("#toc-content").exists()).toBe(true);
+        return wrapper;
+    }
+    function focusOut(el, relatedTarget) {
+        el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget }));
+        return nextTick();
+    }
+    beforeEach(() => {
+        outside = document.createElement("button");
+        document.body.appendChild(outside);
+    });
+    afterEach(() => outside.remove());
+
+    it("closes the TOC when focus moves to an element outside the top bar", async () => {
+        const wrapper = await openToc();
+        await focusOut(wrapper.find("#toc-content").element, outside);
+        expect(wrapper.find("#toc-content").exists()).toBe(false);
+        wrapper.unmount();
+    });
+
+    it("keeps the TOC open when focus goes nowhere (click on blank space, window blur)", async () => {
+        const wrapper = await openToc();
+        const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+        const warns = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await focusOut(wrapper.find("#toc-content").element, null);
+        expect([...errors.mock.calls, ...warns.mock.calls].filter(c => /Unhandled|TypeError/.test(String(c[0]) + String(c[1])))).toEqual([]);
+        errors.mockRestore();
+        warns.mockRestore();
+        expect(wrapper.find("#toc-content").exists()).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("keeps the TOC open when focus moves to another element of the top bar", async () => {
+        const wrapper = await openToc();
+        await focusOut(wrapper.find("#toc-content").element, wrapper.find("#show-toc").element);
+        expect(wrapper.find("#toc-content").exists()).toBe(true);
+        await focusOut(wrapper.find("#show-toc").element, wrapper.find("#toc-content").element);
+        expect(wrapper.find("#toc-content").exists()).toBe(true);
+        wrapper.unmount();
+    });
+
+    it("keeps the TOC open when focus moves to an element enclosing the component (a click on its padding)", async () => {
+        const nav = document.createElement("nav");
+        nav.tabIndex = -1;
+        document.body.appendChild(nav);
+        const { wrapper } = await mountTextNavigation({ attachTo: nav });
+        await wrapper.find("#show-toc").trigger("click");
+        await nextTick();
+        await focusOut(wrapper.find("#toc-content").element, nav);
+        expect(wrapper.find("#toc-content").exists()).toBe(true);
+        wrapper.unmount();
+        nav.remove();
+    });
+
+    it("closes the TOC on Escape from inside it, and gives the toggle button the focus", async () => {
+        const wrapper = await openToc();
+        const entry = wrapper.find("#toc-content a, #toc-content button, #toc-content");
+        await entry.trigger("keydown", { key: "Escape" });
+        expect(wrapper.find("#toc-content").exists()).toBe(false);
+        expect(document.activeElement).toBe(wrapper.find("#show-toc").element);
+        wrapper.unmount();
+    });
+
+    it("closes the TOC on Escape from the toggle button, without moving the focus", async () => {
+        const wrapper = await openToc();
+        const toggle = wrapper.find("#show-toc");
+        outside.focus();
+        await toggle.trigger("keydown", { key: "Escape" });
+        expect(wrapper.find("#toc-content").exists()).toBe(false);
+        expect(document.activeElement).toBe(outside);
+        wrapper.unmount();
+    });
+});
+
 // A long text object comes a part at a time, with its window: its bounds, the starts of its neighbors, its number
 const firstPart = { start_byte: 0, end_byte: 1000, prev_start_byte: null, next_start_byte: 1000, part: 1, part_count: 4 };
 const middlePart = { start_byte: 2000, end_byte: 3000, prev_start_byte: 1000, next_start_byte: 3000, part: 3, part_count: 4 };
