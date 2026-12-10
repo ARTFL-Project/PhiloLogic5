@@ -683,13 +683,6 @@ def _hit(refs, f, first, i):
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
-def _field(lay, refs, f, first, i, k):
-    """Field k (see hits.FIELDS) of hit i of a document's hits of a group"""
-    form, index = _hit(refs, f, first, i)
-    return field_at(lay, form, index, k)
-
-
-@numba.jit(nopython=True, cache=True, nogil=True)
 def _write_row(out, r, division_ids, lay, refs, f, first, i):
     """The hitlist row of hit i of a document's hits of a group in out[r]"""
     form, index = _hit(refs, f, first, i)
@@ -1319,18 +1312,6 @@ def _phrase_docs(lay, group_start, cursors, heaps, state, rare, starts, division
 
 
 # ── Matching kernels ──────────────────────────────────────────────────────────
-
-
-@numba.jit(nopython=True, cache=True, nogil=True)
-def _ref_field(lay, ref, k):
-    """Field k (see hits.FIELDS) of the hit a reference is to"""
-    return field_at(lay, np.int64(ref >> REF_SHIFT), np.int64(ref & REF_MASK), k)
-
-
-@numba.jit(nopython=True, cache=True, nogil=True)
-def _write_ref_row(out, r, division_ids, lay, ref):
-    """The hitlist row of the hit a reference is to in out[r]"""
-    write_row_at(out, r, division_ids, lay, np.int64(ref >> REF_SHIFT), np.int64(ref & REF_MASK))
 
 
 @numba.jit(nopython=True, cache=True, nogil=True)
