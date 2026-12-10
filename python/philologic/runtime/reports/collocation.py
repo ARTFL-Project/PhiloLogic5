@@ -38,6 +38,7 @@ from philologic.runtime.word_properties import (
     property_masks,
     property_names,
     split_properties,
+    term_names,
 )
 
 # Default and bounds for the document-frequency stopword filter (percent of
@@ -474,7 +475,7 @@ def _vectorized_collocation(
     #  Word property arrays, and the query's words of the other vocabulary, if any
     prop_columns, prop_allowed = property_masks(db_path, properties)
     other_ids, other_excluded = _other_vocabulary_filter(colloc_dir, count_lemmas, other_list)
-    matcher = TermMatcher(db_path, terms, property_names(db_path)) if terms else None  # (kept while counting)
+    matcher = TermMatcher(db_path, terms, term_names(db_path)) if terms else None  # (kept while counting)
     terms_table = None if matcher is None else matcher.address
     filtered = prop_columns is not None or other_ids is not None or terms_table is not None
 
@@ -752,8 +753,8 @@ def collocate_keys(collocate, filters):
 def query_exclusions(query_words, filters, db):
     """The query's words, which are not counted (their other occurrences in the sentence included): the keys of the
     count vocabulary, and those of the other one (lemmas when word forms are counted, word forms when lemmas are).
-    A word with properties (aimer:pos:VERB) is left out as the word."""
-    names = property_names(db.path)
+    A word with properties (aimer:pos:VERB, said:lemma:say) is left out as the word."""
+    names = term_names(db.path)
     words = {split_properties(word, names)[0] for word in query_words}
     other = {word for word in words if word.startswith("lemma:") != filters.count_lemmas}
     return set(query_words) | (words - other), other

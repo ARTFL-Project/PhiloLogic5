@@ -28,7 +28,7 @@ from philologic.runtime.ObjectFormatter import format_concordance_distinctive
 from philologic.runtime.attribute_terms import TermMatcher
 from philologic.runtime.Query import get_word_groups, query_terms, resolve_method
 from philologic.runtime.reports.collocation import collocate_filters, collocate_keys
-from philologic.runtime.word_properties import property_names, split_properties
+from philologic.runtime.word_properties import split_properties, term_names
 
 
 def get_representative_passages(request, config):
@@ -98,7 +98,7 @@ def get_representative_passages(request, config):
     main_tids = _resolve_main_tids(config.db_path, hits.filename)
     # and its terms of word properties alone (pos:ADJ), whose hits are words of it wherever they are
     main_terms = query_terms(db, main_q)
-    term_matcher = TermMatcher(db.path, main_terms, property_names(db.path)) if main_terms else None
+    term_matcher = TermMatcher(db.path, main_terms, term_names(db.path)) if main_terms else None
 
     # Bulk-read the multi-word hitlist as a uint32 matrix: for n words (the main
     # query's, then the signature's), length = 9 + 2*(n-1):
@@ -290,7 +290,7 @@ def _resolve_main_tids(db_path, hitlist_filename):
     groups = get_word_groups(terms_path) if os.path.exists(terms_path) else []
     if len(groups) < 2:
         return {}
-    names = property_names(os.path.join(db_path, "data"))
+    names = term_names(os.path.join(db_path, "data"))
     words = {split_properties(key, names)[0] for group in groups[:-1] for key in group}
     main = {}
     for lemmas in (False, True):

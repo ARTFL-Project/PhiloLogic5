@@ -19,7 +19,7 @@ from philologic.runtime.attribute_terms import attribute_term
 from philologic.runtime.hits import INDEX, OVERFLOW_DIR, overflow_count, overflow_name, stored_count
 from philologic.runtime.lmdb_env import lmdb_env
 from philologic.runtime.QuerySyntax import quoted_text
-from philologic.runtime.word_properties import property_names, split_properties
+from philologic.runtime.word_properties import LEMMA, split_properties, term_names, word_forms
 from philologic.utils.ligatures import has_ligature, ligatures_as_letters
 
 
@@ -415,9 +415,11 @@ def _word_and_properties(kind: str, token: str, names):
 
 def _with_spellings(kind, token, expanded, txn, ascii_conversion, lowercase, forms_env, names, has_key):
     """The keys of a word with properties (see _word_and_properties): those of each form its word expands to as a word
-    alone does (maison: maiſon, maîson), which the index has with each of them (has_key, see _index_keys); with a
-    regex, besides those of word_forms.lmdb (expanded, see _forms_keys). expanded otherwise, or without the index, or
-    if none has them, or if the regex expands to more words than a search does (see REGEX_EXPANSION_CAP)."""
+    alone does (maison: maiſon, maîson), which the index has with each of them (has_key, see _index_keys), and with its
+    lemma if any (said:lemma:say), a form of the lemma's hits, with each lemma a regex of lemmas is (said:lemma:sa.*:
+    said:lemma:say...); with a regex, besides those of word_forms.lmdb (expanded, see _forms_keys). expanded otherwise,
+    or without the index, or if none has them, or if the regex expands to more words than a search does (see
+    REGEX_EXPANSION_CAP)."""
     parts = None if has_key is None else _word_and_properties(kind, token, names)
     if parts is None:
         return expanded
@@ -426,12 +428,19 @@ def _with_spellings(kind, token, expanded, txn, ascii_conversion, lowercase, for
     spellings = _expand_positive(word_kind, word, txn, ascii_conversion, lowercase)
     if getattr(spellings, "cut", False):
         return expanded
-    keys = [
-        f"{form}{properties}" for form in spellings if all(has_key(f"{form}:{name}:{value}") for name, value in pairs)
-    ]
+    spellings = [form for form in spellings if all(has_key(f"{form}:{n}:{v}") for n, v in pairs if n != LEMMA)]
+    lemma = next((value for name, value in pairs if name == LEMMA), None)
+    if lemma is None:
+        keys = [f"{form}{properties}" for form in spellings]
+    else:
+        keys = []
+        lemma_keys = _expand_positive_token("LEMMA", f"{LEMMA}:{lemma}", txn, False, False, forms_env, names)
+        for lemma_key, forms in zip(lemma_keys, word_forms(has_key.db_path, lemma_keys)):
+            its = "".join(f":{n}:{lemma_key[len(LEMMA) + 1 :] if n == LEMMA else v}" for n, v in pairs)
+            keys += [f"{form}{its}" for form in spellings if form in forms]
     if not keys:
         return expanded
-    if kind == "ATTR" and _is_regex_pattern(word) and forms_env is not None:
+    if kind == "ATTR" and _is_regex_pattern(word) and forms_env is not None and lemma is None:
         return list(dict.fromkeys(list(expanded) + keys))
     return keys
 
@@ -596,8 +605,21 @@ def cut_terms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatu
     return cut
 
 
-def _group_parts(group):
-    """The tokens of a query group before its NOT, and those after it, which it excludes"""
+def _lemma_first(kind, token, names):
+    """A term of word properties alone with a lemma (pos:VERB:lemma:say, quoted too) as the lemma's term with the other
+    properties (lemma:say:pos:VERB), whose hits the index has: (kind, token)"""
+    text = quoted_text(token) if kind == "QUOTE" else token
+    pairs = attribute_term(text, names) if kind in ("ATTR", "QUOTE") else None
+    lemma = next((value for name, value in pairs or () if name == LEMMA), None)
+    if lemma is None:
+        return kind, token
+    return "LEMMA_ATTR", f"{LEMMA}:{lemma}" + "".join(f":{n}:{v}" for n, v in pairs if (n, v) != (LEMMA, lemma))
+
+
+def _group_parts(group, names):
+    """The tokens of a query group before its NOT, and those after it, which it excludes, terms of word properties
+    alone with a lemma as the lemma's (see _lemma_first)"""
+    group = [_lemma_first(kind, token, names) for kind, token in group]
     for i, (kind, _) in enumerate(group):
         if kind == "NOT":
             return list(group[:i]), list(group[i + 1 :])
@@ -614,19 +636,27 @@ def _excluded(exclude_specs, txn, ascii_conversion, lowercase, forms_env, names,
     return excl
 
 
+class _HasKey:
+    """Whether the index of a database (db_path, its data directory) has a key, called with it: in its LMDB (txn), or
+    as an overflow file (see _with_spellings)"""
+
+    def __init__(self, db_path, txn):
+        self.db_path, self.txn = db_path, txn
+
+    def __call__(self, key):
+        overflow = os.path.join(self.db_path, OVERFLOW_DIR, overflow_name(key))
+        return self.txn.get(key.encode("utf-8")) is not None or os.path.exists(overflow)
+
+
 @contextmanager
 def _index_keys(db_path):
-    """Whether the index of a database (its data directory) has a key: in its LMDB, or as an overflow file (see
-    _with_spellings); None if it has no index"""
+    """Whether the index of a database (its data directory) has a key (see _HasKey); None if it has no index"""
     index = os.path.join(db_path, INDEX)
     if not os.path.exists(index):
         yield None
         return
-    overflow = os.path.join(db_path, OVERFLOW_DIR)
     with lmdb_env(index) as env, env.begin(buffers=True) as txn:
-        yield lambda key: (
-            txn.get(key.encode("utf-8")) is not None or os.path.exists(os.path.join(overflow, overflow_name(key)))
-        )
+        yield _HasKey(db_path, txn)
 
 
 def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatures=False):
@@ -634,13 +664,14 @@ def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_l
     db_path = os.path.normpath(os.path.join(os.path.dirname(freq_file), ".."))
     forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
     forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
-    names = property_names(db_path)
+    names = term_names(db_path)
     with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn, _index_keys(
         db_path
     ) as has_key:
         return [
             _excluded(
-                _group_parts(group)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures, has_key
+                _group_parts(group, names)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures,
+                has_key,
             )
             for group in split
         ]
@@ -661,7 +692,7 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
     db_path = os.path.normpath(os.path.join(os.path.dirname(freq_file), ".."))
     forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
     forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
-    names = property_names(db_path)
+    names = term_names(db_path)
     first = True
     exclusions = []
 
@@ -678,7 +709,7 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
             first = False
 
             # Separate positive tokens from NOT-excluded tokens
-            pos_group, exclude_specs = _group_parts(group)
+            pos_group, exclude_specs = _group_parts(group, names)
 
             # Union of all positive-term expansions (order-preserving, deduped)
             seen: set[str] = set()

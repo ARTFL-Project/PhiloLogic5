@@ -12,7 +12,7 @@ import numpy as np
 import regex as re
 
 from philologic.runtime import HitList
-from philologic.runtime.attribute_terms import Term, attribute_term
+from philologic.runtime.attribute_terms import Term, attribute_term, without_excluded
 from philologic.runtime.exceptions import BadRequest
 from philologic.runtime.hitlist_dir import cooccurrence_hitlist_limit
 from philologic.runtime.hits import (
@@ -46,14 +46,15 @@ from philologic.runtime.word_properties import hits_with_properties, keys_with_p
 from philologic.utils.ligatures import ligatures_as_letters
 
 
-def _load_word_arrays(db_path, txn, words, overflow_words):
+def _load_word_arrays(db_path, txn, words, overflow_words, excluded=()):
     """The Hits of each of words that has some (see _words_hits), in their order, not merged."""
-    return [hits for hits in _words_hits(db_path, txn, words, overflow_words) if hits is not None]
+    return [hits for hits in _words_hits(db_path, txn, words, overflow_words, excluded) if hits is not None]
 
 
-def _words_hits(db_path, txn, words, overflow_words):
+def _words_hits(db_path, txn, words, overflow_words, excluded=()):
     """_word_hits of each of words, in their order: those of words with several properties found together (see
-    word_properties.keys_with_properties)"""
+    word_properties.keys_with_properties); those of lemmas without the words of the forms their group excludes
+    (excluded, see attribute_terms.without_excluded), whose keys aren't forms (lemma:say NOT said)"""
     found, with_colons = [], []
     for word in words:
         if ":" in word:
@@ -67,6 +68,10 @@ def _words_hits(db_path, txn, words, overflow_words):
         for i, hits in zip(with_colons, keys_with_properties(db_path, [words[i] for i in with_colons], stored)):
             hits = stored(words[i]) if hits is None else hits
             found[i] = hits if hits is not None and len(hits) > 0 else None
+    lemmas = [i for i, word in enumerate(words) if word.startswith("lemma:") and found[i] is not None]
+    if excluded and lemmas:
+        for i, hits in zip(lemmas, without_excluded(db_path, [found[i] for i in lemmas], excluded)):
+            found[i] = hits if len(hits) > 0 else None
     return found
 
 
@@ -318,7 +323,7 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
     Without a corpus, all the hits of its forms: their number is known at once (see write_total). The documents in
     doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as without it. With attributes,
     the forms each group excludes (see _run_search), the words may be terms of word properties alone (see
-    multi_word_search.search_terms)."""
+    multi_word_search.search_terms), and lemmas lose the words of those forms (see _words_hits)."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
         words = terms_file.read().split()
     if attributes:
@@ -329,11 +334,12 @@ def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_orde
     with lmdb_env(index_path(db_path)) as env:
         with env.begin(buffers=True) as txn, HitList.hitlist_writer(hitlist_filename) as output_file:
             small_tables = tables(db_path)
+            excluded = attributes[0] if attributes else ()
             if len(words) == 1 and corpus is None and doc_order is None:
-                hits = _word_hits(db_path, txn, words[0], overflow_words)
+                hits = _words_hits(db_path, txn, words, overflow_words, excluded)[0]
                 _write_rows(output_file, no_hits() if hits is None else hits, small_tables[1], hitlist_filename)
                 return
-            arrays = _load_word_arrays(db_path, txn, words, overflow_words)
+            arrays = _load_word_arrays(db_path, txn, words, overflow_words, excluded)
             if not arrays:
                 if corpus is None:
                     write_total(hitlist_filename, 0)
@@ -486,8 +492,9 @@ def _run_search(db_path, filename, split, frequency_file, ascii_conversion, lowe
         exclusions = write_terms_file(
             filename, split, frequency_file, ascii_conversion, lowercase_index, flatten_ligatures
         )
-        # (with terms of word properties alone, the forms each group excludes, which their words can't be)
-        attributes = exclusions if has_attribute_terms(split, property_names(db_path)) else None
+        # (with terms of word properties alone or exclusions, the forms each group excludes, which the words of those
+        # terms and of lemmas can't be)
+        attributes = exclusions if any(exclusions) or has_attribute_terms(split, property_names(db_path)) else None
         doc_order = HitList.docs_in_sort_order(db_path, doc_sort, ascii_conversion) if doc_sort else None
 
         if phrases is not None and len(phrases) == 1 and method not in ("single_term", "phrase_ordered"):

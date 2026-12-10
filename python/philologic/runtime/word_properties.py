@@ -10,7 +10,20 @@ from functools import lru_cache
 import numba
 import numpy as np
 
-from philologic.runtime.hits import POS_MASK, ROW_SHIFT, keys_of, no_hits, subset
+from philologic.runtime.hits import (
+    INDEX,
+    OVERFLOW_DIR,
+    POS_MASK,
+    ROW_SHIFT,
+    index_hits,
+    keys_of,
+    materialized,
+    no_hits,
+    overflow_file,
+    overflow_name,
+    subset,
+)
+from philologic.runtime.lmdb_env import lmdb_env
 
 
 def property_names(db_path):
@@ -34,13 +47,28 @@ def _property_names(colloc_dir, mtime):
     return frozenset(names - {"lemma"})
 
 
+LEMMA = "lemma"  # a word's lemma, as one of its properties in a term (said:lemma:say, pos:VERB:lemma:say)
+
+
+def term_names(db_path):
+    """The names of the pairs of the terms of a query of a database (its data directory): its word properties (see
+    property_names), and the lemma, if its collocation arrays have the words' lemmas, as a property of a word
+    (said:lemma:say) or of a term of properties alone after the first (pos:VERB:lemma:say, the term lemma:say:pos:VERB
+    then: see term_expansion._lemma_first)"""
+    names = property_names(db_path)
+    if os.path.exists(os.path.join(db_path, "collocations", "attr_lemma_ids.npy")):
+        return names | {LEMMA}
+    return names
+
+
 def split_properties(key, names):
     """The word of an index key (with its lemma: prefix, for a lemma) and the (property, value) pairs it ends with,
     read from its end as long as their name is one of names, the word left (lemma:pos:NOUN is the word "lemma": a
-    lemma's keys have one part more, lemma:aimer:pos:VERB)"""
+    lemma's keys have one part more, lemma:aimer:pos:VERB). A key that starts with lemma: has no lemma pair (names
+    with the lemma, see term_names): a lemma's keys, or the word "lemma"'s."""
     parts = key.split(":")
     pairs = []
-    while len(parts) >= 3 and parts[-2] in names:
+    while len(parts) >= 3 and parts[-2] in names and (parts[-2] != LEMMA or parts[0] != LEMMA):
         pairs.append((parts[-2], parts[-1]))
         del parts[-2:]
     pairs.reverse()
@@ -67,7 +95,62 @@ def hits_with_properties(db_path, key, stored_hits):
 def keys_with_properties(db_path, keys, stored_hits):
     """hits_with_properties of each of keys: the hits of those whose properties to check are the same are checked at
     once (a regex of a word with several properties, .*:pos:NOUN:tag:NC, has many: a compiled call for each, in
-    parallel, would cost more than its hits)"""
+    parallel, would cost more than its hits). The index has no key of a word with its lemma (said:lemma:say, see
+    term_names): its hits are those of the word, with its other properties if any, at the positions of the lemma's."""
+    names = term_names(db_path)
+    plain, lemmas = list(keys), {}
+    for i, key in enumerate(keys):
+        if f":{LEMMA}:" in key:
+            word, pairs = split_properties(key, names)
+            if word and any(name == LEMMA for name, _ in pairs):
+                plain[i] = word + "".join(f":{name}:{value}" for name, value in pairs if name != LEMMA)
+                lemmas[i] = [value for name, value in pairs if name == LEMMA]
+    found = _keys_with_properties(db_path, plain, stored_hits)
+    for i, values in lemmas.items():
+        hits = stored_hits(plain[i]) if found[i] is None else found[i]
+        for value in values:
+            hits = _at_positions(hits, stored_hits(f"{LEMMA}:{value}"))
+        found[i] = hits
+    return found
+
+
+def _at_positions(hits, others):
+    """The hits of hits (Hits, or None) at the positions of those of others (the same), both in text order"""
+    if hits is None or others is None or len(hits) == 0 or len(others) == 0:
+        return no_hits()
+    keys, positions = keys_of(hits), keys_of(others if others.skips is None else materialized(others))
+    found = positions[np.minimum(np.searchsorted(positions, keys), len(positions) - 1)]
+    return subset(hits, found == keys)
+
+
+def word_forms(db_path, keys):
+    """The forms of the words of the hits of each of keys of the index, as the index has them (lemma:say: those of the
+    lemma), from the collocation arrays"""
+    colloc_dir = os.path.join(db_path, "collocations")
+    offsets = np.load(os.path.join(colloc_dir, "sent_offsets.npy"), mmap_mode="r")
+    token_ids = np.load(os.path.join(colloc_dir, "token_ids.npy"), mmap_mode="r")
+    starts = np.load(os.path.join(colloc_dir, "vocab_offsets.npy"), mmap_mode="r")
+    strings = np.memmap(os.path.join(colloc_dir, "vocab_strings.bin"), dtype=np.uint8, mode="r")
+    forms = []
+    with lmdb_env(os.path.join(db_path, INDEX)) as env, env.begin(buffers=True) as txn:
+
+        def value_of(key):
+            value = txn.get(key.encode("utf8"))
+            if value is None and os.path.exists(os.path.join(db_path, OVERFLOW_DIR, overflow_name(key))):
+                return overflow_file(db_path, key)
+            return value
+
+        for key in keys:
+            hits = index_hits(value_of, key) or no_hits()
+            at = keys_of(hits if hits.skips is None else materialized(hits))
+            words = offsets[(at >> ROW_SHIFT).astype(np.int64)] + (at & POS_MASK) - np.uint64(1)
+            ids = np.unique(token_ids[words.astype(np.int64)]).tolist()
+            forms.append({strings[starts[i] : starts[i + 1]].tobytes().decode("utf8") for i in ids})
+    return forms
+
+
+def _keys_with_properties(db_path, keys, stored_hits):
+    """keys_with_properties of keys without a lemma"""
     names = property_names(db_path)
     found = [None] * len(keys)
     checks = {}

@@ -159,6 +159,11 @@ class TestCounts:
         result = report(eltec_db, q="light:pos:NOUN", colloc_lemmas="no", colloc_filter_choice="nofilter")
         assert "light" not in all_collocates(result)
 
+    def test_lemma_property_query_word_not_counted(self, eltec_db):
+        """Nor that of a query with its lemma as a property (said:lemma:say)"""
+        result = report(eltec_db, q="said:lemma:say", colloc_lemmas="no", colloc_filter_choice="nofilter")
+        assert "said" not in all_collocates(result)
+
     def test_old_attribute_links(self, eltec_db):
         """A link made before filters could be combined: one value of one property, no other filter"""
         old = report(eltec_db, q="light", colloc_filter_choice="attribute", q_attribute="pos", q_attribute_value="NOUN")
