@@ -35,10 +35,9 @@ def total(db, q, **metadata):
     return len(hits)
 
 
-def in_front(lemma, q):
-    """Whether the first term of q has lemma in front, as a regex matching it alone if it has to (lemma:i[.]e:pos:ADV
-    for i.e)"""
-    return re.fullmatch(re.match(r"lemma:([^:\s]+)", q)[1], lemma) is not None
+def has_lemma(lemma, q):
+    """Whether the first term of q has lemma, as a regex matching it alone if it has to (lemma:i[.]e:pos:ADV for i.e)"""
+    return re.fullmatch(re.search(r'lemma:([^:\s"]+)', q)[1], lemma) is not None
 
 
 def counts(db, q, word_property, **metadata):
@@ -94,7 +93,7 @@ def test_each_lemma_of_terms_of_properties_alone_has_the_query_of_its_hits(eltec
     results = counts(eltec_db, q, "lemma")
     assert results and all("q" in r for r in results)
     for result in results[:10] + results[-10:]:
-        assert in_front(result["label"], result["q"]) and result["q"].endswith(f":{q.split()[-1]}"), result
+        assert has_lemma(result["label"], result["q"]) and result["q"].endswith(f":{q.split()[-1]}"), result
         assert total(eltec_db, result["q"]) == result["count"], result
 
 
@@ -113,7 +112,7 @@ def test_each_lemma_of_a_search_of_lemmas_has_the_query_of_its_hits(eltec_db, q)
     results = counts(eltec_db, q, "lemma")
     assert results and all("q" in r for r in results)
     for result in results[:10] + results[-10:]:
-        assert in_front(result["label"], result["q"]), result
+        assert has_lemma(result["label"], result["q"]), result
         assert total(eltec_db, result["q"]) == result["count"], result
 
 
@@ -128,15 +127,33 @@ def test_lemmas_the_query_syntax_would_read_otherwise(eltec_db):
         assert total(eltec_db, result["q"]) == result["count"], result
 
 
-@pytest.mark.parametrize("q", ["man", "m.n", "man:pos:NOUN", "pos:VERB NOT said"])
-def test_lemmas_without_a_query_of_their_hits(eltec_db, q):
-    """No query has the hits of a word with a lemma (lemma:man has those of all its forms), nor those of a lemma but
-    the forms NOT excludes (lemma:say:pos:VERB NOT said has said): no link"""
+@pytest.mark.parametrize(
+    "q",
+    ["man", "m.n", "feel.*", '"man"', "man:pos:NOUN", "said | says", "pos:VERB NOT said", "m.n NOT men"]
+    + ["said:lemma:sa.*", "pos:VERB:lemma:s.*", "s.*:lemma:say NOT said"],
+)
+def test_each_lemma_of_a_search_of_words_has_the_query_of_its_hits(eltec_db, q):
+    """m.n:lemma:man for the lemma man of m.n, the word with that lemma, and lemma:say:pos:VERB NOT said for the lemma
+    say of pos:VERB NOT said"""
     results = counts(eltec_db, q, "lemma")
-    assert results and not any("q" in r for r in results)
+    assert results and all("q" in r for r in results)
+    for result in results[:10] + results[-10:]:
+        assert has_lemma(result["label"], result["q"]), result
+        assert total(eltec_db, result["q"]) == result["count"], result
+
+
+@pytest.mark.parametrize("q", ["said:lemma:say", "pos:VERB:lemma:say NOT said", "lemma:say NOT said"])
+def test_counts_of_a_search_with_a_lemma(eltec_db, q):
+    """said:lemma:say:pos:VERB for the VERBs of said:lemma:say, and lemma:say:pos:VERB NOT said for those of
+    lemma:say NOT said, whose NOT leaves out said, which the index has under lemma:say:pos:VERB: counted from hits"""
+    results = counts(eltec_db, q, "pos")
+    assert results
+    for result in results:
+        assert total(eltec_db, result["q"]) == result["count"], result
 
 
 def test_no_query_for_a_lemma_with_a_space():
     """The index has the words of νῦν under lemma:νῦν δή too, and of others: no query has the hits of such a lemma"""
-    assert with_lemma([(None, ":pos:ADV")], "lemma:νῦν δή") is None
-    assert with_lemma([(None, ":pos:ADV")], "lemma:νῦν") == "lemma:νῦν:pos:ADV"
+    terms = ([(None, "lemma:", ":pos:ADV")], "")
+    assert with_lemma(terms, "lemma:νῦν δή") is None
+    assert with_lemma(terms, "lemma:νῦν") == "lemma:νῦν:pos:ADV"
