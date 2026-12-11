@@ -162,6 +162,17 @@ DB_LOCALS_DEFAULTS = {
             ]
         ),
     },
+    "transliteration": {
+        "value": {},
+        "comment": "\n".join(
+            [
+                "# The letters a search in Latin letters spells, one for one, in the words of another script, with",
+                '# ascii_conversion: {"h": "η", "e": "ε", ...} for Greek (Beta Code) finds ἧστο with hsto, not ἔστω.',
+                "# Words in Latin letters are still found. Empty, Latin letters find words as unidecode writes them in",
+                "# Latin letters (esto: ἔστω, ἧστο). It needs data/frequencies/unaccented_words.lmdb, which loads write.",
+            ]
+        ),
+    },
     "debug": {
         "value": False,
         "comment": "# If set to True, this enabled debugging messages to be printed out to the Apache error log",

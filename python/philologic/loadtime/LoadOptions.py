@@ -36,6 +36,7 @@ class LoadOptions:
         self.values["parser_factory"] = Parser.XMLParser
         self.values["token_regex"] = Parser.TOKEN_REGEX
         self.values["ascii_conversion"] = Loader.ASCII_CONVERSION
+        self.values["transliteration"] = {}
         self.values["doc_xpaths"] = Parser.DEFAULT_DOC_XPATHS
         self.values["tag_to_obj_map"] = Parser.DEFAULT_TAG_TO_OBJ_MAP
         self.values["metadata_to_parse"] = Parser.DEFAULT_METADATA_TO_PARSE

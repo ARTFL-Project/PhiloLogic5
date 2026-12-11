@@ -3,6 +3,7 @@ with ascii_conversion, a search typed in Greek letters finds the words of its le
 that unidecode makes the same Latin letters (ηστο found ἔστω, both esto), which a search in Latin letters still finds."""
 
 import io
+import os
 import sys
 from pathlib import Path
 
@@ -26,6 +27,8 @@ from philologic.runtime.term_expansion import (
     unaccented,
 )
 from philologic.utils import unaccented_words
+
+from .test_plain_text_parser import new_load  # noqa: F401
 
 WORDS = ["ἧστο", "ἦστο", "ἧστό", "Ἧστο", "ᾖστο", "ἔστω", "ἕστο", "esto", "ὁδός", "ὁδοῦ", "été", "ete"]
 ETA = ["ἧστο", "ἦστο", "ἧστό", "Ἧστο", "ᾖστο"]
@@ -183,3 +186,74 @@ class TestDatabasesLoadedBefore:
         assert not list(index.iterdir())
         assert unaccented_words.main([str(tmp_path)], force=True)
         assert forms("ηστο", frequency_file) == [sorted(ETA)]
+
+
+BETA_CODE = {
+    "a": "α", "b": "β", "g": "γ", "d": "δ", "e": "ε", "z": "ζ", "h": "η", "q": "θ", "i": "ι", "k": "κ", "l": "λ",
+    "m": "μ", "n": "ν", "c": "ξ", "o": "ο", "p": "π", "r": "ρ", "s": "σ", "t": "τ", "u": "υ", "f": "φ", "x": "χ",
+    "y": "ψ", "w": "ω",
+}  # fmt: skip
+
+
+@pytest.mark.unit
+class TestTransliteration:
+    """With the transliteration of db.locals, a search in Latin letters finds the words of another script it spells
+    letter for letter (Beta Code: h is η, e ε), with any diacritics, and the words in Latin letters it is"""
+
+    @pytest.fixture
+    def frequency_file(self, tmp_path):
+        frequency_file = norm_word_lmdb(tmp_path)
+        build_unaccented_words(str(tmp_path))
+        (tmp_path / "db.locals.py").write_text(f"transliteration = {BETA_CODE!r}\n", encoding="utf8")
+        return frequency_file
+
+    @pytest.mark.parametrize(
+        "query, expected",
+        [
+            ("hsto", ETA),
+            ("estw", ["ἔστω"]),
+            ("esto", ["esto", "ἕστο"]),
+            ("ete", ["ete", "été"]),
+            ("hst.*", ETA),
+            ("odos", ["ὁδός"]),
+            ("ηστο", ETA),
+            ('"hsto"', ["hsto"]),  # as it is
+            ('hsto NOT "ἧστό"', ["ἧστο", "ἦστο", "Ἧστο", "ᾖστο"]),
+            ("esto NOT estw", ["esto", "ἕστο"]),
+        ],
+    )
+    def test_forms(self, frequency_file, query, expected):
+        assert forms(query, frequency_file) == [sorted(expected)]
+
+    def test_capitals(self, tmp_path):
+        frequency_file = norm_word_lmdb(tmp_path, lowercase=False)
+        build_unaccented_words(str(tmp_path), lowercase=False)
+        (tmp_path / "db.locals.py").write_text(f"transliteration = {BETA_CODE!r}\n", encoding="utf8")
+        assert forms("Hsto", frequency_file, lowercase=False) == [["Ἧστο"]]
+
+    def test_autocomplete(self, frequency_file, tmp_path):
+        assert sorted(expand_autocomplete("TERM", "hst", frequency_file, str(tmp_path), True, True)) == sorted(ETA)
+        assert sorted(expand_autocomplete("TERM", "est", frequency_file, str(tmp_path), True, True)) == sorted(
+            ["esto", "ἔστω", "ἕστο"]
+        )
+
+    def test_without_the_index(self, tmp_path):
+        """Databases loaded before find words as before until they have it"""
+        frequency_file = norm_word_lmdb(tmp_path)
+        (tmp_path / "db.locals.py").write_text(f"transliteration = {BETA_CODE!r}\n", encoding="utf8")
+        assert forms("esto", frequency_file) == [sorted(ESTO)]
+
+    def test_changed(self, frequency_file, tmp_path):
+        """Read again once db.locals changes"""
+        assert forms("hsto", frequency_file) == [sorted(ETA)]
+        (tmp_path / "db.locals.py").write_text("transliteration = {}\n", encoding="utf8")
+        os.utime(tmp_path / "db.locals.py", ns=(1, 1))
+        assert forms("hsto", frequency_file) == [[]]
+
+    def test_written_by_loads(self, new_load):  # noqa: F811
+        from philologic.Config import DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER, Config
+
+        loader = new_load(f"transliteration = {BETA_CODE!r}\n", "xml")
+        loader.write_db_config()
+        db_locals = Config(str(Path(loader.destination) / "db.locals.py"), DB_LOCALS_DEFAULTS, DB_LOCALS_HEADER)
+        assert db_locals["transliteration"] == BETA_CODE

@@ -150,6 +150,13 @@ token_regex = r"[\p{L}\p{M}\p{N}]+|[&\p{L};]+"
 # search and autocomplete. Turn off if your language does not translate well to ascii (non-European languages in general)
 ascii_conversion = True
 
+# With ascii_conversion, the letters a search in Latin letters spells, one for one, in the words of another script:
+# {"a": "α", "b": "β", "g": "γ", "d": "δ", "e": "ε", "z": "ζ", "h": "η", "q": "θ", "i": "ι", "k": "κ", "l": "λ",
+#  "m": "μ", "n": "ν", "c": "ξ", "o": "ο", "p": "π", "r": "ρ", "s": "σ", "t": "τ", "u": "υ", "f": "φ", "x": "χ",
+#  "y": "ψ", "w": "ω"} (Beta Code) finds ἧστο with hsto, not ἔστω. Words in Latin letters are still found. Empty,
+# Latin letters find words as unidecode writes them in Latin letters (esto: ἔστω, ἧστο).
+transliteration = {}
+
 
 # Define the order in which files are sorted. This will affect the order in which
 # results are displayed. Supply a list of metadata strings, e.g.:
