@@ -119,11 +119,11 @@ def lemma_terms(db, group, names):
 
 
 def as_class(char):
-    """A regex class of char, which the query syntax reads as part of a term: [.] for ., [\\^] for ^, and for a quote
-    or a |, which end terms, its code: [\\x7c] for |"""
+    """A regex class of char, which the query syntax reads as part of a term: [.] for ., [\\^] for ^, and for a quote,
+    a | or a space, which end terms, its code: [\\x7c] for |, [\\x20] for a space"""
     if char in "^[]\\":
         return f"[\\{char}]"
-    return f"[\\x{ord(char):02x}]" if char in '"|' else f"[{char}]"
+    return f"[\\x{ord(char):02x}]" if char in '"| ' else f"[{char}]"
 
 
 def with_lemma(terms, lemma):
@@ -131,14 +131,13 @@ def with_lemma(terms, lemma):
     of the group and the words it excludes, as lemma_terms gives them (None if it has no such query): each term with
     the lemma, but terms of a lemma without its hits, and the words excluded as they are. A lemma with characters the
     query syntax would read otherwise (as a regex's, or ending terms) has each as a regex class of it, which matches
-    the lemmas as they are (lemma:i[.]e for i.e, lemma:feeling[\\x7c]feel for feeling|feel). None for a lemma with a
-    space, under whose key the index has the words of others too (lemma:νῦν δή has those of νῦν), or with a colon,
-    which no lemma has"""
+    the lemmas as they are (lemma:i[.]e for i.e, lemma:feeling[\\x7c]feel for feeling|feel, lemma:νῦν[\\x20]δή for
+    νῦν δή). None for a lemma with a colon or another space than " ", which no lemma has"""
     word = lemma[len("lemma:") :]
-    if terms is None or re.search(r"[\s:]", word):
+    if terms is None or re.search(r"[^\S ]|:", word):
         return None
     terms, excluded = terms
-    word = re.sub(r'[.^$*+?{}()[\]\\|"]', lambda match: as_class(match[0]), word)
+    word = re.sub(r'[.^$*+?{}()[\]\\|" ]', lambda match: as_class(match[0]), word)
     with_it = [f"{before}{word}{after}" for has, before, after in terms if has is None or has(lemma)]
     if not with_it:
         return None

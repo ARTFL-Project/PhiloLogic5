@@ -11,6 +11,7 @@ import pytest
 REPO_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
+from philologic.runtime import Query
 from philologic.runtime.exceptions import BadRequest
 
 
@@ -87,3 +88,18 @@ class TestRegexTokens:
     def test_invalid_regex_in_metadata(self, shakespeare_db):
         hits = shakespeare_db.query("", title=["[hamlet"])
         hits.finish()
+
+
+@pytest.mark.integration
+class TestTermsFile:
+    """A search reads the words its query expands to back from its .terms file."""
+
+    def test_a_word_with_a_space(self, eltec_db, tmp_path):
+        """Each line is one word, spaces included (lemma:νῦν δή in Greek databases): lemma:man woman is no word of
+        this database, and not lemma:man and woman."""
+        filename = str(tmp_path / "hitlist")
+        Path(f"{filename}.terms").write_text("lemma:man\nlemma:man woman\n", encoding="utf8")
+        Query.search_word(eltec_db.path, filename, eltec_db.locals.overflow_words)
+        lemma_man = finished(eltec_db.query("lemma:man"))
+        assert Path(f"{filename}.total").read_text() == str(len(lemma_man))
+        assert os.path.getsize(filename) == os.path.getsize(lemma_man.filename)
