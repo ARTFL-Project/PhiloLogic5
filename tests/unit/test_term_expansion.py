@@ -336,6 +336,50 @@ class TestExpansionCap:
         split = split_terms(group_terms(parse_query(query)))
         assert cut_terms(split, frequency_file, True, True) == cut
 
+    def test_cut_terms_without_ascii_conversion(self, frequency_file, monkeypatch):
+        monkeypatch.setattr(term_expansion, "REGEX_EXPANSION_CAP", 2)
+        split = split_terms(group_terms(parse_query("amour NOT .*t.*")))
+        assert cut_terms(split, frequency_file, False, True) == [(".*t.*", True)]
+
+
+# norm_word.lmdb of databases loaded without ascii_conversion: core loads lowercase its keys, others keep the forms
+LOWERCASED = {"sum": ["sum"], "sunt": ["sunt", "Sunt"], "λόγος": ["λόγος", "Λόγος"], "λόγου": ["λόγου"]}
+AS_THEY_ARE = {"Sunt": ["Sunt"], "sum": ["sum"], "sunt": ["sunt"], "Λόγος": ["Λόγος"], "λόγος": ["λόγος"], "λόγου": ["λόγου"]}
+
+
+@pytest.fixture
+def norm_txn(tmp_path, request):
+    import lmdb
+
+    env = lmdb.open(norm_index(tmp_path, request.param) + ".lmdb", readonly=True, lock=False)
+    with env.begin(buffers=True) as txn:
+        yield txn
+    env.close()
+
+
+@pytest.mark.unit
+class TestWithoutAsciiConversion:
+    """Without ascii_conversion, words are matched as they are, accents and case included, regexes too, quoted or not
+    (sun.* found nothing, nor "λόγ.*", whose scan started from log)."""
+
+    @pytest.mark.parametrize("norm_txn", [LOWERCASED, AS_THEY_ARE], indirect=True)
+    @pytest.mark.parametrize("lowercase", [True, False])
+    @pytest.mark.parametrize(
+        "token, forms",
+        [
+            ("su.*", ["sum", "sunt"]),
+            ("Su.*", ["Sunt"]),
+            ('"su.*"', ["sum", "sunt"]),
+            ("λόγ.*", ["λόγος", "λόγου"]),
+            ('"Λόγ.*"', ["Λόγος"]),
+            ("sunt", ["sunt"]),
+        ],
+    )
+    def test_forms(self, norm_txn, lowercase, token, forms):
+        kind = "QUOTE" if token.startswith('"') else "TERM"
+        assert sorted(_expand_positive(kind, token, norm_txn, False, lowercase)) == sorted(forms)
+        assert _expand_exclude(kind, token, norm_txn, False, lowercase) == set(forms)
+
 
 @pytest.mark.unit
 class TestWordGroups:

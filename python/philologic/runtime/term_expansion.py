@@ -312,6 +312,27 @@ def _lmdb_expand_term(txn, norm_prefix: bytes, pattern_str: str | None = None,
     return results
 
 
+def _forms_as_they_are(txn, text: str, ascii_conversion: bool, lowercase: bool) -> list[str]:
+    """The forms of a word as it is, accents and case included, as quoted words are: those of the index a regex
+    matches whole (as egrep did on the word list), else the word itself. Scans of norm_word.lmdb start from the
+    regex's literal start as its keys have it: normalized with ascii_conversion; else the keys are the forms
+    themselves, lowercased by core loads (see PostFilters.normalized_word_frequencies) but not by all, so as it is and
+    lowercased."""
+    if not _is_regex_pattern(text):
+        return [text] if text else []
+    if ascii_conversion:
+        prefixes = [_normalize_pattern(text, lowercase)[0]]
+    else:
+        prefixes = dict.fromkeys(_regex_scan_args(text, normalize)[0] for normalize in (str, str.lower))
+    forms = Forms()
+    for prefix in prefixes:
+        found = _lmdb_expand_term(txn, prefix, form_pattern=text)
+        forms.cut = forms.cut or found.cut
+        seen = set(forms)
+        forms.extend(form for form in found if form not in seen)
+    return forms
+
+
 def _lmdb_scan_keys(txn, prefix: bytes, pattern_str: str | None = None,
                     max_results: int = 0, prefix_match: bool = False) -> list[str]:
     """Cursor-scan LMDB from prefix, return matching key strings.
@@ -453,26 +474,22 @@ def _expand_positive_token(
 ) -> list[str]:
     """Expand one positive token, as it is, to the list of index lookup keys.
 
-    For TERM/QUOTE with ascii_conversion, expands via norm_word.lmdb (txn).
-    Supports regex patterns (e.g. sens.*) via LMDB cursor scan.
-    For LEMMA/ATTR/LEMMA_ATTR regex, scans word_forms.lmdb (forms_env), see _forms_keys.
+    TERM with ascii_conversion expands via norm_word.lmdb (txn) to the forms of its normalized words; without it, and
+    QUOTE, to the forms as they are (see _forms_as_they_are). Supports regex patterns (e.g. sens.*) via LMDB cursor
+    scan. For LEMMA/ATTR/LEMMA_ATTR regex, scans word_forms.lmdb (forms_env), see _forms_keys.
     """
     if kind in ("TERM", "RANGE"):
-        if ascii_conversion:
-            if _is_regex_pattern(token):
-                norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
-                return _lmdb_expand_term(txn, norm_prefix, pattern_str)
-            return _lmdb_lookup(txn, _norm_key(token, lowercase))
-        else:
-            return [token]
+        if not ascii_conversion:
+            return _forms_as_they_are(txn, token, ascii_conversion, lowercase)
+        if _is_regex_pattern(token):
+            norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
+            return _lmdb_expand_term(txn, norm_prefix, pattern_str)
+        return _lmdb_lookup(txn, _norm_key(token, lowercase))
     elif kind == "QUOTE":
         inner = quoted_text(token)
         if attribute_term(inner, names):  # (as it is: see attribute_terms)
             return [inner]
-        if _is_regex_pattern(inner):  # accent-sensitive, as quoted words: matched against the forms as they are
-            norm_prefix, _ = _normalize_pattern(inner, lowercase)
-            return _lmdb_expand_term(txn, norm_prefix, form_pattern=inner)
-        return [inner] if inner else []
+        return _forms_as_they_are(txn, inner, ascii_conversion, lowercase)
     elif kind in ("LEMMA", "LEMMA_ATTR", "ATTR"):
         if kind == "ATTR" and attribute_term(token, names):  # (as it is: see attribute_terms)
             return [token]
@@ -543,21 +560,17 @@ def _expand_exclude_token(
     Mirrors _expand_positive_token but returns a set for O(1) exclusion checks.
     """
     if kind in ("TERM", "RANGE"):
-        if ascii_conversion:
-            if _is_regex_pattern(token):
-                norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
-                return set(_lmdb_expand_term(txn, norm_prefix, pattern_str))
-            return set(_lmdb_lookup(txn, _norm_key(token, lowercase)))
-        else:
-            return {token}
+        if not ascii_conversion:
+            return set(_forms_as_they_are(txn, token, ascii_conversion, lowercase))
+        if _is_regex_pattern(token):
+            norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
+            return set(_lmdb_expand_term(txn, norm_prefix, pattern_str))
+        return set(_lmdb_lookup(txn, _norm_key(token, lowercase)))
     elif kind == "QUOTE":
         inner = quoted_text(token)
         if attribute_term(inner, names):
             return {inner}
-        if _is_regex_pattern(inner):
-            norm_prefix, _ = _normalize_pattern(inner, lowercase)
-            return set(_lmdb_expand_term(txn, norm_prefix, form_pattern=inner))
-        return {inner}
+        return set(_forms_as_they_are(txn, inner, ascii_conversion, lowercase)) if inner else {inner}
     elif kind in ("LEMMA", "LEMMA_ATTR", "ATTR"):
         if kind == "ATTR" and attribute_term(token, names):
             return {token}
@@ -567,9 +580,9 @@ def _expand_exclude_token(
     return set()
 
 
-def _cap_applies(kind: str, token: str, ascii_conversion: bool, lowercase: bool) -> bool:
+def _cap_applies(kind: str, token: str, lowercase: bool) -> bool:
     """Whether REGEX_EXPANSION_CAP can cut the expansion of a token: a regex with no literal start."""
-    if kind in ("TERM", "RANGE") and ascii_conversion:
+    if kind in ("TERM", "RANGE"):
         pattern = token
     elif kind == "QUOTE":
         pattern = quoted_text(token)
@@ -587,7 +600,7 @@ def cut_terms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatu
         for kind, token in group:
             if kind == "NOT":
                 negated = True
-            elif _cap_applies(kind, token, ascii_conversion, lowercase):
+            elif _cap_applies(kind, token, lowercase):
                 tokens.append((kind, token, negated))
     if not tokens:  # no scan: the usual case
         return []
