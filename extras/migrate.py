@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # Ensure PhiloLogic is importable (works when run from repo, not just venv)
@@ -77,8 +78,9 @@ def ensure_norm_lmdb(db_path):
         print("  Norm LMDB already exists — skipping")
         return
     print("  Building normalized_word_frequencies.lmdb...")
-    from philologic.runtime.term_expansion import _build_norm_lmdb
-    _build_norm_lmdb(freq_file, lmdb_path)
+    from philologic.loadtime.PostFilters import build_norm_word_lmdb
+
+    build_norm_word_lmdb(SimpleNamespace(destination=os.path.join(db_path, "data")))  # as the loader does
     size = sum(e.stat().st_size for e in os.scandir(lmdb_path) if e.is_file())
     print(f"  Norm LMDB built ({size / 1e6:.0f} MB)")
 
@@ -96,8 +98,9 @@ def ensure_forms_lmdb(db_path):
         print("  word_forms LMDB already exists — skipping")
         return False
     print(f"  Building word_forms.lmdb ({len(present)} flat file(s))...")
-    from philologic.runtime.term_expansion import _build_forms_lmdb
-    _build_forms_lmdb(os.path.join(db_path, "data"), lmdb_path)
+    from philologic.loadtime.PostFilters import build_word_forms_lmdb
+
+    build_word_forms_lmdb(SimpleNamespace(destination=os.path.join(db_path, "data")))  # as the loader does
     size = sum(e.stat().st_size for e in os.scandir(lmdb_path) if e.is_file())
     print(f"  word_forms LMDB built ({size / 1e6:.0f} MB)")
     return True
