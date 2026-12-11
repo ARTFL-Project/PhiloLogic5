@@ -316,15 +316,16 @@ def write_total(hitlist_filename, total):
 
 
 def search_word(db_path, hitlist_filename, overflow_words, corpus=None, doc_order=None, attributes=None):
-    """Search for a single word: the words of the .terms file, the forms of the term (as the index has them, each in
-    index order). The hits of one form are written as the index has them; those of several, or only those in the
-    metadata corpus, document after document, by byte offset in each (see merge_order for those at the same one).
-    Without a corpus, all the hits of its forms: their number is known at once (see write_total). The documents in
-    doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as without it. With attributes,
-    the forms each group excludes (see _run_search), the words may be terms of word properties alone (see
-    multi_word_search.search_terms), and lemmas lose the words of those forms (see _words_hits)."""
+    """Search for a single word: the words of the .terms file, one a line (lemma:νῦν δή is one), the forms of the term
+    (as the index has them, each in index order). The hits of one form are written as the index has them; those of
+    several, or only those in the metadata corpus, document after document, by byte offset in each (see merge_order
+    for those at the same one). Without a corpus, all the hits of its forms: their number is known at once (see
+    write_total). The documents in doc_order if any (see multi_word_search._search_docs_in_order), each one's hits as
+    without it. With attributes, the forms each group excludes (see _run_search), the words may be terms of word
+    properties alone (see multi_word_search.search_terms), and lemmas lose the words of those forms (see
+    _words_hits)."""
     with open(f"{hitlist_filename}.terms", "r", encoding="utf8") as terms_file:
-        words = terms_file.read().split()
+        words = [line.strip() for line in terms_file if line.strip()]
     if attributes:
         from philologic.runtime.multi_word_search import search_terms  # (it imports this module)
 

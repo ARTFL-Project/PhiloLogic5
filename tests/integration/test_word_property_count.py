@@ -15,6 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "python"))
 sys.path.insert(0, str(REPO_ROOT / "www"))
 
 from philologic.runtime import WebConfig, WSGIHandler  # noqa: E402
+from philologic.runtime.QuerySyntax import parse_query  # noqa: E402
 from scripts.get_word_property_count import get_word_property_count, with_lemma  # noqa: E402
 
 pytestmark = pytest.mark.integration
@@ -152,8 +153,11 @@ def test_counts_of_a_search_with_a_lemma(eltec_db, q):
         assert total(eltec_db, result["q"]) == result["count"], result
 
 
-def test_no_query_for_a_lemma_with_a_space():
-    """The index has the words of νῦν under lemma:νῦν δή too, and of others: no query has the hits of such a lemma"""
+def test_the_query_of_a_lemma_with_a_space():
+    """Its space as a regex class, which the query syntax keeps in the term (no database of the tests has such a
+    lemma, as νῦν δή in Greek ones)"""
     terms = ([(None, "lemma:", ":pos:ADV")], "")
-    assert with_lemma(terms, "lemma:νῦν δή") is None
+    q = with_lemma(terms, "lemma:νῦν δή")
+    assert parse_query(q) == [("LEMMA_ATTR", q)]
+    assert has_lemma("νῦν δή", q) and not has_lemma("νῦν", q)
     assert with_lemma(terms, "lemma:νῦν") == "lemma:νῦν:pos:ADV"
