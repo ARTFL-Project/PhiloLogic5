@@ -21,6 +21,7 @@ class TestShakespeareCorpusBuild:
         assert db_path.exists(), "Database directory should exist"
         assert (db_path / "toms.db").exists(), "toms.db should exist"
         assert (db_path / "hits.lmdb").exists(), "hits.lmdb should exist"
+        assert (db_path / "frequencies" / "unaccented_words.lmdb").exists(), "with ascii_conversion"
 
     def test_sql_tables_created(self, shakespeare_db_path):
         """Test that all required SQL tables exist."""

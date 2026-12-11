@@ -25,6 +25,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from tqdm import tqdm
 from unidecode import unidecode
 
+from philologic.Config import DB_LOCALS_DEFAULTS
 from philologic.utils import count_lines
 
 
@@ -655,6 +656,24 @@ def build_norm_word_lmdb(loader_obj):
     print("%s: norm_word LMDB index built (%d keys)." % (time.ctime(), len(mapping)), flush=True)
 
 
+def build_unaccented_words_lmdb(loader_obj):
+    """With ascii_conversion, write the index of the words that have a letter of another script than Latin by their
+    letters without diacritics, which searches of such words read (frequencies/unaccented_words.lmdb, see
+    term_expansion.build_unaccented_words), from the norm_word LMDB index: after build_norm_word_lmdb."""
+    from philologic.runtime import term_expansion
+
+    if loader_obj.ascii_conversion is not True:
+        return
+    if term_expansion.icu is None:
+        print("%s: No unaccented words index: it needs PyICU." % time.ctime(), flush=True)
+        return
+    print("%s: Building unaccented words LMDB index..." % time.ctime(), flush=True)
+    # (case-folded as searches fold them: with the lowercase_index of db.locals, which loads leave at its default)
+    lowercase = DB_LOCALS_DEFAULTS["lowercase_index"]["value"]
+    count = term_expansion.build_unaccented_words(loader_obj.destination, lowercase)
+    print("%s: Unaccented words LMDB index built (%d keys)." % (time.ctime(), count), flush=True)
+
+
 def lemma_and_attribute_frequencies(loader_obj):
     """Write the lemmas / word_attributes / lemma_word_attributes flat files.
 
@@ -902,6 +921,7 @@ DefaultPostFilters = [
     word_frequencies,
     normalized_word_frequencies,
     build_norm_word_lmdb,
+    build_unaccented_words_lmdb,
     lemma_and_attribute_frequencies,
     build_word_forms_lmdb,
     metadata_frequencies,

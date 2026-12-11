@@ -5,8 +5,8 @@ Usage:
     python migrate.py /var/www/html/philologic5
 
 Performs the following phases (ordered to minimize disruption):
-  1. Migrate collocation data, build normalized_word_frequencies.lmdb, convert the word index (hits.lmdb), and
-     clean stale KWIC caches
+  1. Migrate collocation data, build normalized_word_frequencies.lmdb and unaccented_words.lmdb, convert the word
+     index (hits.lmdb), and clean stale KWIC caches
   2. Remove legacy CGI files (reports/, scripts/, dispatcher.py, webApp.py, .htaccess)
   3. Copy updated app/ source to each database
   4. Rebuild the frontend (npm run build) for each database
@@ -130,6 +130,14 @@ def ensure_metadata_word_index(db_path):
     print(f"  Metadata word index built ({n_keys} keys, {size / 1e6:.0f} MB)")
 
 
+def ensure_unaccented_words(db_path):
+    """With ascii_conversion, write the index of unaccented words of other scripts than Latin if absent (data/
+    frequencies/unaccented_words.lmdb, see philologic.utils.unaccented_words)"""
+    from philologic.utils.unaccented_words import main
+
+    main([db_path])
+
+
 def ensure_compact_index(db_path, cores=4):
     """Write the word index in the format of this version (data/hits.lmdb, see philologic.utils.compact_index) if
     absent: from words.lmdb, with the collocation arrays (migrate_collocation). words.lmdb is left as it is. Returns
@@ -246,6 +254,7 @@ def _migrate_one(db_path, cores=4):
             ensure_norm_lmdb(db_path)
             ensure_forms_lmdb(db_path)
             ensure_metadata_word_index(db_path)
+            ensure_unaccented_words(db_path)
             hits_summary = ensure_compact_index(db_path, cores)
 
     # Build one-line summary
@@ -575,6 +584,7 @@ def main():
                 ensure_norm_lmdb(db_path)
                 ensure_forms_lmdb(db_path)
                 ensure_metadata_word_index(db_path)
+                ensure_unaccented_words(db_path)
                 ensure_compact_index(db_path, args.cores)
         else:
             print("\nPhase 1: Skipped (--skip-collocation)")

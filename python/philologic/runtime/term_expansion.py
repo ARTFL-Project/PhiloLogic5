@@ -6,7 +6,11 @@ scanning, LEMMA/ATTR expansion, NOT-term exclusion, and autocomplete.
 """
 
 import os
+import shutil
+import unicodedata
+from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 
 import lmdb
 import regex as re
@@ -19,12 +23,21 @@ from philologic.runtime.QuerySyntax import quoted_text
 from philologic.runtime.word_properties import LEMMA, split_properties, term_names, word_forms
 from philologic.utils.ligatures import has_ligature, ligatures_as_letters
 
+try:
+    import icu
+except ImportError:  # searches then look words up as _norm makes them only (see _norm_txn)
+    icu = None
+
 
 # Flat files (in frequencies/) that feed word_forms.lmdb
 _FORMS_FLAT_FILES = ("lemmas", "word_attributes", "lemma_word_attributes")
 
 # A regex with no literal start scans the whole word index: it expands to this many word forms at most
 REGEX_EXPANSION_CAP = 10000
+
+# The words of a database with ascii_conversion that have a letter of another script than Latin, by their letters
+# without diacritics (see unaccented), in frequencies/
+UNACCENTED_WORDS = "unaccented_words.lmdb"
 
 
 class Forms(list):
@@ -41,6 +54,99 @@ def _norm(token: str, lowercase: bool = True) -> str:
 
 def _norm_key(token: str, lowercase: bool = True) -> bytes:
     return _norm(token, lowercase).encode("utf-8")
+
+
+@lru_cache(maxsize=None)
+def _is_diacritic(char: str) -> bool:
+    """Whether char is a mark that Unicode's collation ignores when it compares words without their accents (at
+    primary strength, that of ICU's root collation): accents, Greek breathings and iota subscript, Hebrew points, Arabic
+    vowel marks, but not the vowel signs of Indic scripts or Thai, which are letters there"""
+    if not unicodedata.category(char).startswith("M"):
+        return False
+    elements = _root_collator().createCollationElementIterator(char)
+    while (order := elements.next()) != icu.CollationElementIterator.NULLORDER:
+        if icu.CollationElementIterator.primaryOrder(order):
+            return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _root_collator():
+    return icu.Collator.createInstance(icu.Locale.getRoot())
+
+
+def _without_diacritics(text: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFD", text) if not _is_diacritic(char))
+
+
+def unaccented(word: str, lowercase: bool = True) -> str:
+    """word without its diacritics (see _is_diacritic), case-folded (ς as σ, ß as ss), or with lowercase False, its
+    lower-case letters only, as unaccented_words.lmdb has words. Unlike those of _norm, its letters stay those of its
+    script: ἧστο is ηστο, ἔστω εστω, where _norm makes both esto."""
+    letters = _without_diacritics(word)
+    if lowercase:
+        letters = letters.casefold()
+    else:
+        letters = "".join(char.casefold() if char.islower() else char for char in letters)
+    return unicodedata.normalize("NFC", _without_diacritics(letters))
+
+
+_NON_LATIN_LETTER = re.compile(r"(?=\p{L})[^\p{Latin}\p{Common}\p{Inherited}]")
+
+
+def _non_latin(token: str) -> bool:
+    """Whether token has a letter of another script than Latin (Greek, Cyrillic, Hebrew...): with ascii_conversion,
+    such a term is looked up by its letters without diacritics (see unaccented), the others as _norm makes them, in
+    Latin letters (esto: ἔστω, ἧστο, and the words of Latin letters esto)."""
+    return _NON_LATIN_LETTER.search(token) is not None
+
+
+class _NormTxn:
+    """A transaction of norm_word.lmdb, read as the transaction it is, with that of the database's unaccented words
+    (letters: None if it has none, or without ascii_conversion)"""
+
+    def __init__(self, txn, letters=None):
+        self.txn, self.letters = txn, letters
+
+    def get(self, key):
+        return self.txn.get(key)
+
+    def cursor(self):
+        return self.txn.cursor()
+
+
+@contextmanager
+def _norm_txn(freq_file, ascii_conversion):
+    """A transaction of norm_word.lmdb (that of freq_file), with ascii_conversion one of the database's unaccented
+    words too if it has them (see _NormTxn)"""
+    letters_path = os.path.join(os.path.dirname(freq_file), UNACCENTED_WORDS)
+    use_letters = ascii_conversion and icu is not None and os.path.exists(letters_path)
+    letters = lmdb_env(letters_path) if use_letters else nullcontext()
+    with lmdb_env(freq_file + ".lmdb") as env, letters as letters_env, env.begin(buffers=True) as txn:
+        if letters_env is None:
+            yield _NormTxn(txn)
+        else:
+            with letters_env.begin(buffers=True) as letters_txn:
+                yield _NormTxn(txn, letters_txn)
+
+
+def _folding(txn, token: str, lowercase: bool):
+    """The transaction a term is looked up in with ascii_conversion, and the function normalizing it as its keys are:
+    the database's unaccented words (see unaccented) for a term with a letter of another script than Latin, if it has
+    them; else norm_word.lmdb (see _norm)"""
+    letters = getattr(txn, "letters", None)
+    if letters is not None and _non_latin(token):
+        return letters, lambda text: unaccented(text, lowercase)
+    return txn, lambda text: _norm(text, lowercase)
+
+
+def _folded(txn, token: str, lowercase: bool) -> list[str]:
+    """The forms of a term with ascii_conversion: those of its word, or a regex's, of the words it matches, without
+    accents (see _folding)"""
+    txn, normalize = _folding(txn, token, lowercase)
+    if _is_regex_pattern(token):
+        return _lmdb_expand_term(txn, *_pattern_scan_args(token, normalize))
+    return _lmdb_lookup(txn, normalize(token).encode("utf-8"))
 
 
 def _long_s_variants(kind: str, token: str) -> list[str]:
@@ -241,9 +347,13 @@ def _normalize_regex(pattern: str, normalize) -> str:
 
 
 def _normalize_pattern(token: str, lowercase: bool = True) -> tuple[bytes, str]:
-    """_regex_scan_args for norm_word.lmdb, whose keys are normalized words: all the regex's literal characters are
-    normalized (not only those before its first metacharacter), so that "pr.mière" matches "premiere"."""
-    normalize = lambda s: _norm(s, lowercase)  # noqa: E731
+    """_regex_scan_args for norm_word.lmdb, whose keys are normalized words (see _pattern_scan_args)"""
+    return _pattern_scan_args(token, lambda s: _norm(s, lowercase))
+
+
+def _pattern_scan_args(token: str, normalize) -> tuple[bytes, str]:
+    """_regex_scan_args for keys normalized by normalize: all the regex's literal characters are normalized (not only
+    those before its first metacharacter), so that "pr.mière" matches "premiere"."""
     normalized = _normalize_regex(token, normalize)
     try:
         re.compile(normalized)
@@ -474,17 +584,15 @@ def _expand_positive_token(
 ) -> list[str]:
     """Expand one positive token, as it is, to the list of index lookup keys.
 
-    TERM with ascii_conversion expands via norm_word.lmdb (txn) to the forms of its normalized words; without it, and
-    QUOTE, to the forms as they are (see _forms_as_they_are). Supports regex patterns (e.g. sens.*) via LMDB cursor
+    TERM with ascii_conversion expands via norm_word.lmdb (txn) to the forms of its normalized words, or with a letter of
+    another script than Latin, via the database's unaccented words (see _folding); without it, and QUOTE, to the forms
+    as they are (see _forms_as_they_are). Supports regex patterns (e.g. sens.*) via LMDB cursor
     scan. For LEMMA/ATTR/LEMMA_ATTR regex, scans word_forms.lmdb (forms_env), see _forms_keys.
     """
     if kind in ("TERM", "RANGE"):
         if not ascii_conversion:
             return _forms_as_they_are(txn, token, ascii_conversion, lowercase)
-        if _is_regex_pattern(token):
-            norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
-            return _lmdb_expand_term(txn, norm_prefix, pattern_str)
-        return _lmdb_lookup(txn, _norm_key(token, lowercase))
+        return _folded(txn, token, lowercase)
     elif kind == "QUOTE":
         inner = quoted_text(token)
         if attribute_term(inner, names):  # (as it is: see attribute_terms)
@@ -562,10 +670,7 @@ def _expand_exclude_token(
     if kind in ("TERM", "RANGE"):
         if not ascii_conversion:
             return set(_forms_as_they_are(txn, token, ascii_conversion, lowercase))
-        if _is_regex_pattern(token):
-            norm_prefix, pattern_str = _normalize_pattern(token, lowercase)
-            return set(_lmdb_expand_term(txn, norm_prefix, pattern_str))
-        return set(_lmdb_lookup(txn, _norm_key(token, lowercase)))
+        return set(_folded(txn, token, lowercase))
     elif kind == "QUOTE":
         inner = quoted_text(token)
         if attribute_term(inner, names):
@@ -588,7 +693,12 @@ def _cap_applies(kind: str, token: str, lowercase: bool) -> bool:
         pattern = quoted_text(token)
     else:
         return False
-    return _is_regex_pattern(pattern) and not _normalize_pattern(pattern, lowercase)[0]
+    if not _is_regex_pattern(pattern):
+        return False
+    starts = [_normalize_pattern(pattern, lowercase)[0]]
+    if kind != "QUOTE" and _non_latin(pattern) and icu is not None:  # looked up by its letters (see _folding)
+        starts.append(_pattern_scan_args(pattern, lambda s: unaccented(s, lowercase))[0])
+    return not all(starts)
 
 
 def cut_terms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatures=False) -> list[tuple[str, bool]]:
@@ -605,7 +715,7 @@ def cut_terms(split, freq_file, ascii_conversion, lowercase=True, flatten_ligatu
     if not tokens:  # no scan: the usual case
         return []
     cut = []
-    with lmdb_env(freq_file + ".lmdb") as env, env.begin(buffers=True) as txn:
+    with _norm_txn(freq_file, ascii_conversion) as txn:
         for kind, token, negated in tokens:
             expanded = _expand_positive(
                 kind, token, txn, ascii_conversion, lowercase, flatten_ligatures=flatten_ligatures
@@ -675,9 +785,7 @@ def excluded_forms(split, freq_file, ascii_conversion, lowercase=True, flatten_l
     forms_lmdb_path = os.path.join(db_path, "frequencies", "word_forms.lmdb")
     forms = lmdb_env(forms_lmdb_path) if os.path.exists(forms_lmdb_path) else nullcontext()
     names = term_names(db_path)
-    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn, _index_keys(
-        db_path
-    ) as has_key:
+    with _norm_txn(freq_file, ascii_conversion) as txn, forms as forms_env, _index_keys(db_path) as has_key:
         return [
             _excluded(
                 _group_parts(group, names)[1], txn, ascii_conversion, lowercase, forms_env, names, flatten_ligatures,
@@ -706,9 +814,7 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
     first = True
     exclusions = []
 
-    with lmdb_env(freq_file + ".lmdb") as env, forms as forms_env, env.begin(buffers=True) as txn, _index_keys(
-        db_path
-    ) as has_key:
+    with _norm_txn(freq_file, ascii_conversion) as txn, forms as forms_env, _index_keys(db_path) as has_key:
         for group in split:
             if not first:
                 try:
@@ -745,6 +851,47 @@ def expand_query_not(split, freq_file, dest_fh, ascii_conversion, lowercase=True
                     except TypeError:
                         dest_fh.write((form + "\n").encode("utf-8"))
     return exclusions
+
+
+# ── Unaccented words ──────────────────────────────────────────────────────────
+
+
+def build_unaccented_words(db_path: str, lowercase: bool = True) -> int:
+    """Write the index of the words of a database (db_path: its data directory) that have a letter of another script
+    than Latin by their letters without diacritics (frequencies/unaccented_words.lmdb, see unaccented; lowercase is
+    the database's lowercase_index), from its norm_word.lmdb. Searches with ascii_conversion look up their terms with
+    such a letter in it (see _folding). Returns the number of keys written."""
+    freq_dir = os.path.join(db_path, "frequencies")
+    lmdb_path = os.path.join(freq_dir, UNACCENTED_WORDS)
+    words = defaultdict(dict)
+    env = lmdb.open(os.path.join(freq_dir, "normalized_word_frequencies.lmdb"), readonly=True, lock=False)
+    try:
+        max_key_size = env.max_key_size()
+        with env.begin() as txn:
+            for value in txn.cursor().iternext(keys=False):
+                for form in bytes(value).decode("utf-8").split("\x00"):
+                    if _non_latin(form):
+                        key = unaccented(form, lowercase).encode("utf-8")
+                        if 0 < len(key) <= max_key_size:
+                            words[key][form] = None
+    finally:
+        env.close()
+    for path in (lmdb_path + ".tmp", lmdb_path + ".new", lmdb_path + ".old"):
+        shutil.rmtree(path, ignore_errors=True)
+    tmp_env = lmdb.open(lmdb_path + ".tmp", map_size=2 * 1024 * 1024 * 1024, writemap=True, sync=False, metasync=False)
+    with tmp_env.begin(write=True) as txn:
+        for key, forms in words.items():
+            txn.put(key, "\x00".join(forms).encode("utf-8"))
+    tmp_env.sync(True)
+    os.makedirs(lmdb_path + ".new")
+    tmp_env.copy(lmdb_path + ".new", compact=True)
+    tmp_env.close()
+    shutil.rmtree(lmdb_path + ".tmp")
+    if os.path.exists(lmdb_path):  # replaced as searches go on: they read the old one, or none (see _norm_txn)
+        os.rename(lmdb_path, lmdb_path + ".old")
+    os.rename(lmdb_path + ".new", lmdb_path)
+    shutil.rmtree(lmdb_path + ".old", ignore_errors=True)
+    return len(words)
 
 
 # ── Metadata inverted word index ──────────────────────────────────────────────
@@ -889,7 +1036,15 @@ def metadata_word_prefix_scan(db_path: str, field: str, prefix: str,
 
 
 def _autocomplete_forms(txn, raw_token: str, ascii_conversion: bool, lowercase: bool, max_results: int) -> list[str]:
-    """The forms of norm_word.lmdb that start with raw_token, or that a regex matches the start of"""
+    """The forms of norm_word.lmdb that start with raw_token, or that a regex matches the start of; with
+    ascii_conversion, of the database's unaccented words for a token with a letter of another script than Latin (see
+    _folding)"""
+    if ascii_conversion and getattr(txn, "letters", None) is not None and _non_latin(raw_token):
+        txn, normalize = _folding(txn, raw_token, lowercase)
+        if _is_regex_pattern(raw_token):
+            prefix, pattern_str = _pattern_scan_args(raw_token, normalize)
+            return _lmdb_expand_term(txn, prefix, pattern_str, max_results, prefix_match=True)
+        return _lmdb_expand_term(txn, normalize(raw_token).encode("utf-8"), None, max_results)
     if _is_regex_pattern(raw_token):
         norm_prefix, pattern_str = _normalize_pattern(raw_token, lowercase and ascii_conversion)
         return _lmdb_expand_term(txn, norm_prefix, pattern_str, max_results, prefix_match=True)
@@ -923,17 +1078,16 @@ def expand_autocomplete(kind: str, token: str, frequency_file: str, db_path: str
         raw_token = quoted_text(token) if kind == "QUOTE" else token
         if not raw_token:
             return []
-        with lmdb_env(frequency_file + ".lmdb") as env:
-            with env.begin(buffers=True) as txn:
-                variants = _long_s_variants(kind, raw_token)
-                if len(variants) == 1:
-                    return _autocomplete_forms(txn, raw_token, ascii_conversion, lowercase, max_results)
-                forms: list[str] = []
-                for variant in variants:
-                    for form in _autocomplete_forms(txn, variant, ascii_conversion, lowercase, max_results):
-                        if form not in forms and len(forms) < max_results:
-                            forms.append(form)
-                return forms
+        with _norm_txn(frequency_file, ascii_conversion) as txn:
+            variants = _long_s_variants(kind, raw_token)
+            if len(variants) == 1:
+                return _autocomplete_forms(txn, raw_token, ascii_conversion, lowercase, max_results)
+            forms: list[str] = []
+            for variant in variants:
+                for form in _autocomplete_forms(txn, variant, ascii_conversion, lowercase, max_results):
+                    if form not in forms and len(forms) < max_results:
+                        forms.append(form)
+            return forms
 
     elif kind in ("LEMMA", "ATTR", "LEMMA_ATTR"):
         if not token:

@@ -14,7 +14,11 @@ Full-text word search is unique in having the concept of a "term", which is eith
 or a group of plain/quoted terms joined by `|`, optionally followed by `NOT` and another term-like filter expression.
 When specifying a query, one can select a query method to constrain the relation between terms, such as `within k words` or `in the same sentence`
 
-1. plain terms are evaluated without regard to accent or to case. Regexes are permitted.
+1. plain terms are evaluated without regard to accent or to case. Regexes are permitted. With `ascii_conversion`, a term
+   typed in Latin letters finds the words it is in Latin letters, whatever their script (`esto` finds `ἔστω` and `ἧστο`),
+   and a term with letters of another script (Greek, Cyrillic, Hebrew...) the words of its letters, whatever their
+   diacritics (`ηστο` finds `ἧστο`, `ἦστο` and `ᾖστο`, not `ἔστω`). Diacritics are the marks that Unicode's collation
+   ignores when it compares words without their accents.
 2. quoted terms are case and accent sensitive. Regexes are permitted.
 3. a quoted term with spaces is a phrase: its words are found next to each other, in order. With a query method such as
    `within k words` or `in the same sentence`, the phrase is one term: its words stay together, and the phrase counts as
