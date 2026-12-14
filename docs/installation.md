@@ -322,6 +322,12 @@ Databases loaded before version 5.5 need their word index converted once (`data/
 
 Once the upgraded server searches them, `data/words.lmdb` and `data/overflow_words` can be removed. A database without `data/collocations` needs `extras/migrate.py` instead, which converts it too.
 
+Databases loaded with `ascii_conversion` by an earlier version search words of other scripts than Latin by their letters without diacritics (`ηστο` finds `ἧστο`, not `ἔστω`) once they have the index of those words (`data/frequencies/unaccented_words.lmdb`, which `extras/migrate.py` writes too); until then, they search them as before:
+
+```bash
+/var/lib/philologic5/philologic_env/bin/python3 -m philologic.utils.unaccented_words /path/to/database ...
+```
+
 After upgrading, restart Gunicorn:
 
 ```bash

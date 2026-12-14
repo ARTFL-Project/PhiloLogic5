@@ -22,6 +22,7 @@ from philologic.runtime.Query import (
     split_terms,
 )
 from philologic.runtime.QuerySyntax import parse_query, group_terms, parse_date_query, quoted_text
+from philologic.runtime.term_expansion import build_unaccented_words
 
 
 @pytest.mark.unit
@@ -464,6 +465,24 @@ class TestWordsTheIndexHasWhole:
         has it (ascii_conversion looks it up so already)"""
         assert query_parse("main-d'œuvre", self.config(tmp_path, False, flatten_ligatures=True)) == "main-d'œuvre"
         assert query_parse("main-d'œuvre", self.config(tmp_path / "before", False)) == "main d œuvre"
+
+    def test_other_scripts(self, tmp_path):
+        """A word in Greek letters is looked up by its letters, as searches look it up once the database has its
+        unaccented words: εστω-δε is not ἧστο-δέ there, both esto-de in Latin letters"""
+        configs = {}
+        for name in ("before", "after"):  # (a database loaded before them, and one that has them)
+            configs[name] = self.config(tmp_path / name, True)
+            norm_words = tmp_path / name / "data" / "frequencies" / "normalized_word_frequencies.lmdb"
+            env = lmdb.open(str(norm_words), map_size=1 << 20)
+            with env.begin(write=True) as txn:
+                txn.put("esto-de".encode("utf-8"), "ἧστο-δέ".encode("utf-8"))
+            env.close()
+        build_unaccented_words(str(tmp_path / "after" / "data"))
+        assert query_parse("εστω-δε", configs["before"]) == "εστω-δε"
+        assert query_parse("ἧστο-δέ", configs["after"]) == "ἧστο-δέ"
+        assert query_parse("ηστο-δε", configs["after"]) == "ηστο-δε"
+        assert query_parse("εστω-δε", configs["after"]) == "εστω δε"
+        assert query_parse("esto-de", configs["after"]) == "esto-de"
 
     def test_without_the_index(self, tmp_path):
         """A database without its index (as the tests' configs) splits words as the rules do"""

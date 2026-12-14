@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from bisect import bisect_left, bisect_right
+from contextlib import ExitStack
 from pathlib import Path
 
 import numba
@@ -799,7 +800,8 @@ def apply_rules(text, rules):
 
 class IndexedWords:
     """Whether the index of the database of a web config has a word (as a search for it would find it), its index
-    opened the first time it's asked"""
+    opened the first time it's asked: with ascii_conversion, norm_word.lmdb, and the unaccented words for a word with a
+    letter of another script than Latin (see term_expansion._folding)"""
 
     def __init__(self, config):
         db_path = getattr(config, "db_path", None)
@@ -810,8 +812,8 @@ class IndexedWords:
             self.flatten_ligatures = config.db_locals["flatten_ligatures"] is True
             index = "frequencies/normalized_word_frequencies.lmdb" if self.ascii_conversion else INDEX
             self.path = os.path.join(db_path, "data", index)
-        self.env = self.txn = None
-        self.context = None
+        self.txn = None
+        self.context = ExitStack()
 
     def __enter__(self):
         return self
@@ -823,14 +825,19 @@ class IndexedWords:
             if not os.path.exists(self.path):
                 self.path = None
                 return False
-            self.context = lmdb_env(self.path)
-            self.env = self.context.__enter__()
-            self.txn = self.env.begin(buffers=True)
-        if self.ascii_conversion:
-            from philologic.runtime.term_expansion import _norm_key  # lazy, as in write_terms_file
+            if self.ascii_conversion:
+                from philologic.runtime.term_expansion import _norm_txn  # lazy, as in write_terms_file
 
-            key = _norm_key(word, self.lowercase)
-            return bool(key) and self.txn.get(key) is not None
+                self.txn = self.context.enter_context(_norm_txn(self.path.removesuffix(".lmdb"), True))
+            else:
+                env = self.context.enter_context(lmdb_env(self.path))
+                self.txn = self.context.enter_context(env.begin(buffers=True))
+        if self.ascii_conversion:
+            from philologic.runtime.term_expansion import _folding
+
+            txn, normalize = _folding(self.txn, word, self.lowercase)
+            key = normalize(word).encode("utf-8")
+            return bool(key) and txn.get(key) is not None
         word = word.lower() if self.lowercase else word
         if self.flatten_ligatures:  # as the index has it
             word = ligatures_as_letters(word)
@@ -838,9 +845,7 @@ class IndexedWords:
         return any(self.txn.get(form.encode("utf-8")) is not None for form in {word, word.replace("ſ", "s")})
 
     def __exit__(self, *exception):
-        if self.txn is not None:
-            self.txn.abort()
-            self.context.__exit__(None, None, None)
+        self.context.close()
 
 
 # The search methods: those of the search form, and those they resolve to (which links of the client use too)
