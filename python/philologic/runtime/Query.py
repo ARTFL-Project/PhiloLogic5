@@ -801,7 +801,8 @@ def apply_rules(text, rules):
 class IndexedWords:
     """Whether the index of the database of a web config has a word (as a search for it would find it), its index
     opened the first time it's asked: with ascii_conversion, norm_word.lmdb, and the unaccented words for a word with a
-    letter of another script than Latin (see term_expansion._folding)"""
+    letter of another script than Latin, or in Latin letters with the database's transliteration (see
+    term_expansion._foldings)"""
 
     def __init__(self, config):
         db_path = getattr(config, "db_path", None)
@@ -833,11 +834,14 @@ class IndexedWords:
                 env = self.context.enter_context(lmdb_env(self.path))
                 self.txn = self.context.enter_context(env.begin(buffers=True))
         if self.ascii_conversion:
-            from philologic.runtime.term_expansion import _folding
+            from philologic.runtime.term_expansion import _foldings
 
-            txn, normalize = _folding(self.txn, word, self.lowercase)
-            key = normalize(word).encode("utf-8")
-            return bool(key) and txn.get(key) is not None
+            for txn, normalize, keep in _foldings(self.txn, word, self.lowercase):
+                key = normalize(word).encode("utf-8")
+                forms = txn.get(key) if key else None
+                if forms is not None and (keep is None or any(map(keep, bytes(forms).decode("utf-8").split("\x00")))):
+                    return True
+            return False
         word = word.lower() if self.lowercase else word
         if self.flatten_ligatures:  # as the index has it
             word = ligatures_as_letters(word)

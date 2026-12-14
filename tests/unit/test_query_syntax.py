@@ -466,23 +466,39 @@ class TestWordsTheIndexHasWhole:
         assert query_parse("main-d'œuvre", self.config(tmp_path, False, flatten_ligatures=True)) == "main-d'œuvre"
         assert query_parse("main-d'œuvre", self.config(tmp_path / "before", False)) == "main d œuvre"
 
+    def greek_config(self, tmp_path, unaccented_words=True, transliteration=None):
+        """A database with ascii_conversion that has ἧστο-δέ (esto-de in Latin letters), its unaccented words, and the
+        transliteration of its db.locals"""
+        config = self.config(tmp_path, True)
+        data = tmp_path / "data"
+        env = lmdb.open(str(data / "frequencies" / "normalized_word_frequencies.lmdb"), map_size=1 << 20)
+        with env.begin(write=True) as txn:
+            txn.put("esto-de".encode("utf-8"), "ἧστο-δέ".encode("utf-8"))
+        env.close()
+        if unaccented_words:
+            build_unaccented_words(str(data))
+        if transliteration:
+            (data / "db.locals.py").write_text(f"transliteration = {transliteration!r}\n", encoding="utf8")
+        return config
+
     def test_other_scripts(self, tmp_path):
         """A word in Greek letters is looked up by its letters, as searches look it up once the database has its
         unaccented words: εστω-δε is not ἧστο-δέ there, both esto-de in Latin letters"""
-        configs = {}
-        for name in ("before", "after"):  # (a database loaded before them, and one that has them)
-            configs[name] = self.config(tmp_path / name, True)
-            norm_words = tmp_path / name / "data" / "frequencies" / "normalized_word_frequencies.lmdb"
-            env = lmdb.open(str(norm_words), map_size=1 << 20)
-            with env.begin(write=True) as txn:
-                txn.put("esto-de".encode("utf-8"), "ἧστο-δέ".encode("utf-8"))
-            env.close()
-        build_unaccented_words(str(tmp_path / "after" / "data"))
-        assert query_parse("εστω-δε", configs["before"]) == "εστω-δε"
-        assert query_parse("ἧστο-δέ", configs["after"]) == "ἧστο-δέ"
-        assert query_parse("ηστο-δε", configs["after"]) == "ηστο-δε"
-        assert query_parse("εστω-δε", configs["after"]) == "εστω δε"
-        assert query_parse("esto-de", configs["after"]) == "esto-de"
+        config = self.greek_config(tmp_path / "after")
+        assert query_parse("ἧστο-δέ", config) == "ἧστο-δέ"
+        assert query_parse("ηστο-δε", config) == "ηστο-δε"
+        assert query_parse("εστω-δε", config) == "εστω δε"
+        assert query_parse("esto-de", config) == "esto-de"
+        assert query_parse("εστω-δε", self.greek_config(tmp_path / "before", unaccented_words=False)) == "εστω-δε"
+
+    def test_transliteration(self, tmp_path):
+        """A word in Latin letters is looked up as the letters it spells too, and as the words in Latin letters it is"""
+        beta_code = {"h": "η", "e": "ε", "s": "σ", "t": "τ", "o": "ο", "d": "δ", "w": "ω"}
+        config = self.greek_config(tmp_path, transliteration=beta_code)
+        assert query_parse("hsto-de", config) == "hsto-de"
+        assert query_parse("estw-de", config) == "estw de"
+        assert query_parse("esto-de", config) == "esto de"  # not a word in Latin letters, nor εστο-δε
+        assert query_parse("aujourd'hui", config) == "aujourd'hui"
 
     def test_without_the_index(self, tmp_path):
         """A database without its index (as the tests' configs) splits words as the rules do"""

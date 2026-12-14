@@ -273,7 +273,7 @@ def new_load(tmp_path, monkeypatch):
         monkeypatch.setattr(Loader, attribute, type(getattr(Loader, attribute))())
     for attribute in ("post_filters", "debug", "words_to_index", "destination", "workdir", "textdir", "web_app_dir",
                       "default_object_level", "token_regex", "cores", "ascii_conversion", "metadata_sql_types",
-                      "suppress_word_attributes"):  # fmt: skip
+                      "suppress_word_attributes", "transliteration"):  # fmt: skip
         monkeypatch.setattr(Loader, attribute, getattr(Loader, attribute, None), raising=False)
     (tmp_path / "t.txt").write_text(pages_text(5), encoding="utf8")
     load_config = tmp_path / "load_config.py"

@@ -287,6 +287,14 @@ OPTIONS = [
         basic=True,
     ),
     Option(
+        "transliteration",
+        "dict",
+        {},
+        "indexing",
+        "Lets searches typed in Latin letters find words of another script letter for letter: map each lowercase Latin "
+        "letter to the letter it stands for (Beta Code for Greek maps h to eta, w to omega). Needs ASCII conversion.",
+    ),
+    Option(
         "lowercase_index",
         "bool",
         True,

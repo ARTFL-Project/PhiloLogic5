@@ -759,6 +759,7 @@ class Loader:
     token_regex = ""
     cores = 2
     ascii_conversion = ASCII_CONVERSION
+    transliteration = {}
     lemmas = None
     attributes_to_skip = {
         "start_byte",
@@ -809,6 +810,7 @@ class Loader:
         cls.token_regex = loader_options["token_regex"]
         cls.cores = loader_options["cores"]
         cls.ascii_conversion = loader_options["ascii_conversion"]
+        cls.transliteration = loader_options.get("transliteration", {})
         cls.metadata_sql_types = loader_options["metadata_sql_types"]
         if loader_options["lemma_file"] is not None:
             cls.lemmas = {}
@@ -2033,6 +2035,7 @@ class Loader:
             "normalized_fields": self.normalized_fields,
             "debug": self.debug,
             "ascii_conversion": Loader.ascii_conversion,
+            "transliteration": Loader.transliteration,
             "metadata_sql_types": metadata_sql_types,
         }
         db_values["token_regex"] = self.token_regex
