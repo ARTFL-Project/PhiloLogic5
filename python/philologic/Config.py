@@ -166,10 +166,11 @@ DB_LOCALS_DEFAULTS = {
         "value": {},
         "comment": "\n".join(
             [
-                "# The letters a search in Latin letters spells, one for one, in the words of another script, with",
-                '# ascii_conversion: {"h": "η", "e": "ε", ...} for Greek (Beta Code) finds ἧστο with hsto, not ἔστω.',
-                "# Words in Latin letters are still found. Empty, Latin letters find words as unidecode writes them in",
-                "# Latin letters (esto: ἔστω, ἧστο). It needs data/frequencies/unaccented_words.lmdb, which loads write.",
+                "# Lets searches typed in Latin letters find words of another script letter for letter: map each lowercase Latin",
+                '# letter to the letter it stands for (capitals follow), e.g. Beta Code for Greek {"h": "η", "s": "σ", "t": "τ",',
+                '# "o": "ο", ...}: hsto finds ἧστο, not ἔστω. Left empty, Latin letters match through ascii_conversion, which can',
+                "# merge letters (Greek ε and η both become e). Needs ascii_conversion and data/frequencies/unaccented_words.lmdb,",
+                "# which loads write (for older databases: python3 -m philologic.utils.unaccented_words /path/to/database).",
             ]
         ),
     },
