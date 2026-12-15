@@ -237,9 +237,9 @@ function getQueryTerms(group, index) {
     $http
         .get(`${$dbUrl}/scripts/get_query_terms.py`, {
             params: {
+                ...paramsFilter(route.query),
                 q: group,
                 approximate: 0,
-                ...paramsFilter(route.query),
             },
         })
         .then((response) => {
