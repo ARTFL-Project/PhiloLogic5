@@ -119,7 +119,7 @@
                                 </h3>
                             </div>
                             <ul class="list-group list-group-flush" role="list">
-                                <li class="pt-1"
+                                <li class="pt-1 landing-entry"
                                     v-for="(result, resultIndex) in group.results.slice(0, groupDisplay[groupIndex])"
                                     :key="resultIndex" role="listitem">
                                     <citations :citation="buildCitationObject(result.metadata, citationList, result.count)"
@@ -345,6 +345,13 @@ handleUrlParameters();
 @use "../assets/styles/theme.module.scss" as theme;
 
 #landing-page-container {
+    // a wrapped citation's later lines line up with its first (which Citations indents by .5rem) and keep off the card border
+    .landing-entry {
+        padding-left: 0.5rem;
+        padding-right: 0.5rem;
+        text-indent: -0.5rem;
+    }
+
     .btn-light {
         background-color: #fff;
         border-width: 0px 1px 0px 0px;
