@@ -250,8 +250,8 @@ function externalTooltipHandler(context) {
 
         const position = chart.canvas.getBoundingClientRect();
         customTooltip.style = {
-            left: position.left + window.pageXOffset + tooltip.caretX + "px",
-            top: position.top + window.pageYOffset + tooltip.caretY + "px",
+            left: position.left + tooltip.caretX + "px",
+            top: position.top + tooltip.caretY + "px",
         };
     }
 }
