@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mount, flushPromises } from "@vue/test-utils";
 import { nextTick } from "vue";
 import { createTestPinia, createTestI18n, createTestConfig, createTestRouter, createMockHttp } from "./helpers.js";
@@ -201,6 +201,43 @@ describe("SearchArguments with approximate search", () => {
         const button = wrapper.find(".term-group-word");
         expect(button.text()).toBe("liberté (27 similar terms)");
         expect(wrapper.text()).not.toContain("libert0");
+    });
+});
+
+describe("SearchArguments similar terms of a later group", () => {
+    it("asks for the words of the clicked group, not of the whole query", async () => {
+        const foi = '"foi" | "foï"';
+        const amour = '"aamour" | "amour" | "âmour"';
+        const http = createMockHttp({
+            "get_term_groups.py": {
+                term_groups: [foi, amour],
+                approximate_groups: [{ term: "foi", variants: 2 }, { term: "amour", variants: 3 }],
+            },
+            "get_query_terms.py": ["aamour", "amour", "âmour"],
+        });
+        const pinia = createTestPinia();
+        const config = createTestConfig();
+        const query = { q: "foi amour", approximate: "yes", approximate_ratio: "90", report: "concordance" };
+        const router = createTestRouter({ name: "concordance", path: "/concordance", query });
+        await router.isReady();
+        const store = useMainStore();
+        store.formData = { ...store.formData, ...query };
+        store.description = { start: 1, end: 25, results_per_page: 25, termGroups: [] };
+        const wrapper = mount(SearchArguments, {
+            props: { resultStart: 1, resultEnd: 25 },
+            global: {
+                plugins: [pinia, createTestI18n(), router],
+                provide: { $http: http, $dbUrl: "/testdb", $philoConfig: config },
+                stubs: { BibliographyCriteria: { template: "<div />" } },
+                mocks: { $philoConfig: config, $dbUrl: "/testdb", $scrollTo: vi.fn() },
+            },
+        });
+        await flushPromises();
+        await wrapper.findAll(".term-group-word")[1].trigger("click");
+        await flushPromises();
+        const call = http.get.mock.calls.find(c => c[0].includes("get_query_terms"));
+        expect(call[1].params.q).toBe(amour);
+        expect(call[1].params.approximate).toBe(0);
     });
 });
 
