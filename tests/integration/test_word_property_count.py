@@ -161,3 +161,31 @@ def test_the_query_of_a_lemma_with_a_space():
     assert parse_query(q) == [("LEMMA_ATTR", q)]
     assert has_lemma("νῦν δή", q) and not has_lemma("νῦν", q)
     assert with_lemma(terms, "lemma:νῦν") == "lemma:νῦν:pos:ADV"
+
+
+@pytest.mark.parametrize("q", ["m.n", "lemma:m.n", "feel.* | said", "lemma:.*ness", "m.n NOT men"])
+def test_counts_of_a_regex_are_those_of_its_search(eltec_db, q, monkeypatch):
+    """Counted from the hits of the search, not from the index keys of the regex with each value, which take a scan
+    of the index each: more than a thousand for the pos tagset of a Greek database"""
+    module = sys.modules[get_word_property_count.__module__]
+    monkeypatch.setattr(module, "index_keys", lambda *args: pytest.fail("an expansion of the regex for each value"))
+    results = counts(eltec_db, q, "pos")
+    assert results
+    assert sum(r["count"] for r in results) == total(eltec_db, q)
+    for result in results:
+        assert total(eltec_db, result["q"]) == result["count"], result
+
+
+@pytest.mark.parametrize("q", ["pos:PART", "m.n"])
+def test_no_count_of_words_without_the_property(eltec_db, q):
+    """Most words have no join: their value is empty, which no query finds (m.n:join:), so it has no count even in a
+    database that lists it among the values"""
+
+    def with_empty_value(request, config):
+        config.word_attributes["join"] = ["", *config.word_attributes["join"]]
+        return get_word_property_count(request, config)
+
+    results = call(with_empty_value, eltec_db, q=q, word_property="join")["results"]
+    assert "" not in [r["label"] for r in results]
+    for result in results:
+        assert total(eltec_db, result["q"]) == result["count"], result

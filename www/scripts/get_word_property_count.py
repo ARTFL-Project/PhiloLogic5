@@ -57,10 +57,17 @@ def has_properties(group, names):
     return any(kind not in ("OR", "NOT") and term_properties(kind, token, names)[1] for kind, token in group)
 
 
+def has_regex(group):
+    """Whether a term of a single-word group is a regex (lov.*, lemma:.*ness): the index keys of its words with each
+    value would take a scan of the index for each value (a pos tagset can have more than a thousand), so its hits are
+    counted by value from the hits themselves (see counts_from_hits)"""
+    return any(kind in ("TERM", "LEMMA") and _is_regex_pattern(token) for kind, token in group)
+
+
 def with_value(group, word_property, value, names, ids):
     """The query of the hits of a single-word group whose word has word_property=value (ids: the ids of its values,
-    see word_properties.value_ids), for a group a term of which has properties already (see has_properties): each term
-    gets it (pos:NOUN:tag:NC, love:pos:NOUN:tag:NC), or has it instead of a regex of it (pos:ADJ for pos:A.*), but
+    see word_properties.value_ids), for a group whose hits are counted by value (see has_properties, has_regex): each
+    term gets it (pos:NOUN:tag:NC, love:pos:NOUN:tag:NC), or has it instead of a regex of it (pos:ADJ for pos:A.*), but
     those with another value of it, which have no such hits; quoted terms stay quoted, exact forms, and the words the
     group excludes (NOT) as they are"""
     terms, excluded = [], []
@@ -146,7 +153,8 @@ def with_lemma(terms, lemma):
 
 def counts_from_hits(db, request, group, word_property, values, names):
     """The hits of the query (a single-word group, in the metadata corpus if any) whose word has each of values of
-    word_property, counted from its hits, as the counts of get_word_property_count give them"""
+    word_property, counted from its hits, as the counts of get_word_property_count give them. Not those of words
+    without it, whose value is empty: no query finds them (am.*:pos:), and a database may list that value too"""
     if word_property not in names:
         return []
     hits = db.query(request.q, request["method"], request["arg"], raw_results=True, **request.metadata)
@@ -155,7 +163,7 @@ def counts_from_hits(db, request, group, word_property, values, names):
     return [
         {"label": value, "count": int(counts[ids[value]]), "q": with_value(group, word_property, value, names, ids)}
         for value in values
-        if value in ids and counts[ids[value]] > 0
+        if value and value in ids and counts[ids[value]] > 0
     ]
 
 
@@ -280,7 +288,7 @@ def get_word_property_count(request, config):
             raise BadRequest(f"{request.word_property!r} is no word property of this database")
         possible_word_properties = config.word_attributes[request.word_property]
         names = term_names(db.path)
-        if has_properties(split[0], names):
+        if has_properties(split[0], names) or (has_regex(split[0]) and request.word_property in names):
             word_property_count = counts_from_hits(
                 db, request, split[0], request.word_property, possible_word_properties, names
             )
