@@ -64,4 +64,21 @@ describe("Bibliography", () => {
         // mounts here, not the stub.
         expect(wrapper.find(".facets-column").exists()).toBe(true);
     });
+
+    it("numbers dictionary entries through the page, not from the start of each volume", async () => {
+        const entry = (title, n) => ({
+            citation: [], philo_id: [n, 1], metadata_fields: { title }, context: `<p>entry ${n}</p>`, object_type: "div1",
+        });
+        const http = createMockHttp({
+            "bibliography.py": {
+                description: { start: 26, end: 28, n: 0, results_per_page: 25 },
+                results: [entry("Tome premier", 1), entry("Tome premier", 2), entry("Tome second", 3)],
+                results_length: 28, query_done: true, result_type: "div1",
+            },
+        });
+        const wrapper = mountBibliography({ http, philoConfig: { dictionary_bibliography: true } });
+        await flushPromises();
+        await nextTick();
+        expect(wrapper.findAll(".number").map((number) => number.text())).toEqual(["26", "27", "28"]);
+    });
 });

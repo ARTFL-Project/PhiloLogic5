@@ -44,10 +44,11 @@
                             <header class="citation-dico-container">
                                 <div class="cite" :data-id="result.philo_id.join(' ')"
                                     :id="`dict-citation-${groupKey}-${index}`">
-                                    <span class="number" aria-hidden="true">{{ results.description.start + index
-                                        }}</span>
+                                    <span class="number" aria-hidden="true">{{
+                                        results.description.start + result.position - 1
+                                    }}</span>
                                     <citations :citation="result.citation"
-                                        :result-number="results.description.start + index"></citations>
+                                        :result-number="results.description.start + result.position - 1"></citations>
                                 </div>
                             </header>
                             <div class="pt-3 px-3 text-content" select-word :position="result.position">
