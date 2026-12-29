@@ -349,6 +349,20 @@ span.note {
     font-variant: small-caps;
 }
 
+#app [rend="sup"],
+#app [rend="sub"] {
+    font-size: 0.75em;
+    line-height: 0;
+}
+
+#app [rend="sup"] {
+    vertical-align: super;
+}
+
+#app [rend="sub"] {
+    vertical-align: sub;
+}
+
 #app [rend="hand"]::before {
     content: "\261E\FE0E\00A0";
 }
