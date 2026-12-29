@@ -30,6 +30,7 @@ class TestBadParameters:
             ("reports/kwic.py", {**Q, "results_per_page": "abc"}, 400, "results_per_page must be a whole number"),
             ("reports/concordance.py", {**Q, "start": str(2**64)}, 400, "start is too large"),
             ("reports/concordance.py", {**Q, "approximate": "yes", "approximate_ratio": "abc"}, 400, "approximate_ratio"),
+            ("reports/concordance.py", {**Q, "approximate": "yes", "approximate_letters": "3"}, 400, "approximate_letters"),
             ("reports/bibliography.py", {"start": "abc"}, 400, "start must be a whole number"),
             ("scripts/get_total_results.py", {**Q, "start": "abc"}, 400, "start must be a whole number"),
             ("reports/concordance.py", {**Q, "sort_by": "philo_seq"}, 400, "can't be sorted by 'philo_seq'"),

@@ -133,7 +133,9 @@
 
                                 <select class="form-select form-select-sm d-inline-block"
                                     style="max-width: fit-content; margin-left: 0.5rem"
-                                    v-model="formData.approximate_ratio" :disabled="!approximateSelected"
+                                    id="approximate-letters" :value="approximateValue"
+                                    @change="selectApproximate($event.target.value)"
+                                    :disabled="!approximateSelected"
                                     :aria-label="$t('searchForm.approximateMatchLabel')">
                                     <option v-for="value in approximateValues" :key="value.value" :value="value.value">
                                         {{ value.text }}
@@ -455,11 +457,21 @@ const dictionary = philoConfig.dictionary;
 const metadataInputStyle = philoConfig.metadata_input_style;
 const reports = philoConfig.search_reports;
 const wordAttributes = philoConfig.word_attributes;
+// Links from before the menu gave the letters that may differ have a similarity in percent, shown as such
+const oldSimilarity = computed(() =>
+    formData.value.approximate === "yes" && !formData.value.approximate_letters
+        ? formData.value.approximate_ratio : ""
+);
 // Labels as computed, or as message keys, follow the language chosen
 const approximateValues = computed(() => [
-    { text: t("searchForm.similarity", { n: 90 }), value: "90" },
-    { text: t("searchForm.similarity", { n: 80 }), value: "80" },
+    { text: t("searchForm.oneLetterDifferent"), value: "1" },
+    { text: t("searchForm.twoLettersDifferent"), value: "2" },
+    ...(oldSimilarity.value
+        ? [{ text: t("searchForm.similarity", { n: oldSimilarity.value }), value: "similarity" }] : []),
 ]);
+const approximateValue = computed(() =>
+    oldSimilarity.value ? "similarity" : formData.value.approximate_letters || "1"
+);
 const methodOptions = computed(() => [
     { text: t("searchForm.within"), value: "proxy" },
     { text: t("searchForm.withinExactly"), value: "exact_cooc" },
@@ -553,10 +565,7 @@ function toggleCoocOrder() {           // eslint-disable-line no-unused-vars
 
 function toggleApproximate() {         // eslint-disable-line no-unused-vars
     approximateSelected.value = !approximateSelected.value;
-    store.updateFormDataField({
-        key: "approximate_ratio",
-        value: approximateSelected.value ? "90" : "",
-    });
+    selectApproximate(approximateSelected.value ? "1" : "");
 }
 
 function toggleForm() {
@@ -581,8 +590,10 @@ function closeFormOnEscape(event) {           // eslint-disable-line no-unused-v
     if (focusInOptions) document.getElementById("show-search-form")?.focus();
 }
 
-function selectApproximate(approximateValue) {     // eslint-disable-line no-unused-vars
-    store.updateFormDataField({ key: "approximate_ratio", value: approximateValue });
+function selectApproximate(letters) {
+    if (letters === "similarity") return;
+    store.updateFormDataField({ key: "approximate_letters", value: letters });
+    store.updateFormDataField({ key: "approximate_ratio", value: "" });
 }
 
 // ── Submit / reset / report change ───────────────────────────────────────────

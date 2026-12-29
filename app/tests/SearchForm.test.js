@@ -214,6 +214,38 @@ describe("SearchForm", () => {
         await nextTick();
     });
 
+    it("searches for words with one letter different, or two if chosen", async () => {
+        const wrapper = mountSearchForm();
+        const store = useMainStore();
+        await wrapper.find("#show-search-form").trigger("click");
+        const menu = wrapper.find("#approximate-letters");
+        expect(menu.element.value).toBe("1"); // what checking the box will do
+
+        await wrapper.find("#approximate-input").trigger("change");
+        expect(menu.findAll("option").map((option) => option.element.value)).toEqual(["1", "2"]);
+        expect(store.formData).toMatchObject({ approximate: "yes", approximate_letters: "1", approximate_ratio: "" });
+
+        await menu.setValue("2");
+        expect(store.formData).toMatchObject({ approximate: "yes", approximate_letters: "2", approximate_ratio: "" });
+
+        await wrapper.find("#approximate-input").trigger("change");
+        expect(store.formData).toMatchObject({ approximate: "no", approximate_letters: "", approximate_ratio: "" });
+    });
+
+    it("keeps the similarity of an old link until another choice is made", async () => {
+        const wrapper = mountSearchForm();
+        const store = useMainStore();
+        store.updateFormData({ ...store.formData, approximate: "yes", approximate_ratio: "80" });
+        await wrapper.find("#show-search-form").trigger("click");
+        const menu = wrapper.find("#approximate-letters");
+        expect(menu.element.selectedOptions[0].textContent).toContain("80%");
+        expect(store.formData).toMatchObject({ approximate_letters: "", approximate_ratio: "80" });
+
+        await menu.setValue("1");
+        expect(store.formData).toMatchObject({ approximate: "yes", approximate_letters: "1", approximate_ratio: "" });
+        expect(menu.findAll("option").length).toBe(2);
+    });
+
     // --- @change="toggleCoocOrder" ---
     it("toggles co-occurrence order in advanced options", async () => {
         const wrapper = mountSearchForm();

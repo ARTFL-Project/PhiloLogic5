@@ -327,6 +327,7 @@ function removeFromTermsList(word, groupIndex) {
     }
     formData.value.q = termGroupsCopy.value.join(" ");
     formData.value.approximate = "no";
+    formData.value.approximate_letters = "";
     formData.value.approximate_ratio = "";
 }
 

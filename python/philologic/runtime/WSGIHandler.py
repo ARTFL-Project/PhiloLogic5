@@ -86,6 +86,10 @@ class WSGIHandler(object):
             self.byte = self.cgi["byte"]
 
         if "approximate" in self.cgi:
+            # The letters that may differ, or from older clients and links, how similar words are, in percent
+            self.approximate_letters = whole_number("approximate_letters", self["approximate_letters"], 0)
+            if self.approximate_letters not in (0, 1, 2):
+                raise BadRequest(f"approximate_letters must be 1 or 2, not {self.approximate_letters}")
             ratio = self.cgi.get("approximate_ratio", [""])[0]
             if ratio != "":
                 try:

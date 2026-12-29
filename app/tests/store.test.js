@@ -57,6 +57,8 @@ describe("Main Store", () => {
         expect(store.reportValues.concordance.has("q")).toBe(true);
         expect(store.reportValues.concordance.has("method")).toBe(true);
         expect(store.reportValues.concordance.has("author")).toBe(true);
+        expect(store.reportValues.concordance.has("approximate_letters")).toBe(true);
+        expect(store.reportValues.concordance.has("approximate_ratio")).toBe(true); // of older links
         expect(store.reportValues.kwic.has("first_kwic_sorting_option")).toBe(true);
         expect(store.reportValues.collocation.has("colloc_within")).toBe(true);
         expect(store.reportValues.collocation.has("filter_df_pct")).toBe(true);

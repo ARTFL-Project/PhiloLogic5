@@ -5,7 +5,7 @@
 import hashlib
 import os
 
-from Levenshtein import ratio
+from Levenshtein import distance, ratio
 from philologic.runtime.attribute_terms import attribute_term
 from philologic.runtime.Query import get_word_groups, rewrite_terms_file, split_terms
 from philologic.runtime.QuerySyntax import group_terms, parse_query
@@ -64,12 +64,26 @@ def get_all_words(db, request, query_groups):
     return word_groups
 
 
+def similarity_test(request):
+    """The test of whether a word is similar to one of the query: at most approximate_letters letters changed, added or
+    dropped, or for the clients and links from before it, a ratio of at least approximate_ratio, where a changed letter
+    counts as one dropped and one added."""
+    if request.approximate_letters:
+        letters = request.approximate_letters
+        return lambda query_word, word: distance(query_word, word, score_cutoff=letters) <= letters
+    minimum = float(request.approximate_ratio)
+    return lambda query_word, word: ratio(query_word, word) >= minimum
+
+
 def find_similar_words(db, config, request):
-    """Edit distance function."""
+    """The query with each word replaced by the words of the database similar to it (see similarity_test)."""
     # Check if lookup is cached
     hashed_query = hashlib.sha256()
     hashed_query.update(request["q"].encode("utf8"))
-    hashed_query.update(str(request.approximate_ratio).encode("utf8"))
+    if request.approximate_letters:
+        hashed_query.update(f" letters:{request.approximate_letters}".encode("utf8"))
+    else:
+        hashed_query.update(str(request.approximate_ratio).encode("utf8"))
     approximate_filename = os.path.join(db.hitlist_dir, f"{hashed_query.hexdigest()}.approximate_terms")
     if os.path.isfile(approximate_filename):
         with open(approximate_filename, encoding="utf8") as fh:
@@ -83,6 +97,7 @@ def find_similar_words(db, config, request):
     names = property_names(db.path)
     new_query_groups = [{word for word in group if attribute_term(word, names)} for group in word_groups]
     word_groups = [[word for word in group if not attribute_term(word, names)] for group in word_groups]
+    is_similar = similarity_test(request)
     with open(file_path, encoding="utf8") as fh:
         for line in fh:
             line = line.strip()
@@ -90,7 +105,7 @@ def find_similar_words(db, config, request):
                 normalized_word, regular_word = line.split("\t")
                 for pos, word_group in enumerate(word_groups):
                     for query_word in word_group:
-                        if ratio(query_word, normalized_word) >= float(request.approximate_ratio):
+                        if is_similar(query_word, normalized_word):
                             new_query_groups[pos].add(f'"{regular_word}"')
             except ValueError:
                 pass

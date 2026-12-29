@@ -19,7 +19,8 @@ export const useMainStore = defineStore("main", {
             filter_frequency: 100,
             filter_df_pct: "1",
             approximate: "no",
-            approximate_ratio: 100,
+            approximate_letters: "",
+            approximate_ratio: "",
             start_date: "",
             end_date: "",
             year_interval: "",
@@ -91,7 +92,8 @@ export const useMainStore = defineStore("main", {
                 filter_frequency: 100,
                 filter_df_pct: "1",
                 approximate: "no",
-                approximate_ratio: 100,
+                approximate_letters: "",
+                approximate_ratio: "",
                 start_date: "",
                 end_date: "",
                 year_interval: philoConfig.time_series_interval,
@@ -108,7 +110,7 @@ export const useMainStore = defineStore("main", {
             }
             this.defaultFields = defaults;
 
-            const commonFields = ["q", "approximate", "approximate_ratio", ...philoConfig.metadata];
+            const commonFields = ["q", "approximate", "approximate_letters", "approximate_ratio", ...philoConfig.metadata];
             this.reportValues = {
                 concordance: new Set([
                     ...commonFields,

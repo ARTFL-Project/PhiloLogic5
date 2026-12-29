@@ -36,6 +36,7 @@ export function paramsFilter(formValues) {
         validFields = new Set(Object.keys(formValues));
     }
     if (formValues.approximate == "no") {
+        formValues.approximate_letters = "";
         formValues.approximate_ratio = "";
     }
     for (const field in formValues) {
