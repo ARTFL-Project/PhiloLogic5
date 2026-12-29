@@ -40,7 +40,7 @@
                 <div class="list-group" v-for="(group, groupKey) in results.results" :key="groupKey" role="group">
                     <article class="list-group-item p-0" v-for="(result, index) in group" :key="index"
                         style="border-width: 0">
-                        <div class="card philologic-occurrence mx-2 mb-4 shadow-sm">
+                        <div class="card philologic-occurrence text-view mx-2 mb-4 shadow-sm">
                             <header class="citation-dico-container">
                                 <div class="cite" :data-id="result.philo_id.join(' ')"
                                     :id="`dict-citation-${groupKey}-${index}`">
