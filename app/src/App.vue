@@ -336,6 +336,23 @@ span.note {
     display: inline;
 }
 
+/* Support for rend attribute of TEI files, in every report */
+#app [rend="bold"] {
+    font-weight: 700;
+}
+
+#app [rend="italic"] {
+    font-style: italic;
+}
+
+#app [rend="smallcaps"] {
+    font-variant: small-caps;
+}
+
+#app [rend="hand"]::before {
+    content: "\261E\FE0E\00A0";
+}
+
 .xml-l {
     display: block;
 }

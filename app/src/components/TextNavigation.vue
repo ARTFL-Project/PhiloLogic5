@@ -1482,19 +1482,7 @@ body {
     font-weight: 700;
 }
 
-// Support for rend attribute of TEI files
-:deep([rend="bold"]) {
-    font-weight: 700;
-}
-
-:deep([rend="italic"]) {
-    font-style: italic;
-}
-
-:deep([rend="smallcaps"]) {
-    font-variant: small-caps;
-}
-
+// Support for rend attribute of TEI files: those of inline text are in App.vue, for every report
 :deep(p[rend="center"]) {
     text-align: center;
     display: block;
