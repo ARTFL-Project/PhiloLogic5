@@ -1371,6 +1371,12 @@ body {
     margin-top: 10px;
 }
 
+/* The first paragraph of an article runs on from its headword, inline and so without a margin: articles of one
+paragraph would touch the next one */
+:deep(div ~ div[type="article"]) {
+    margin-top: $leading * 1em;
+}
+
 /*Note handling*/
 :deep(.popover-content .xml-p:not(:first-of-type)) {
     display: block;
